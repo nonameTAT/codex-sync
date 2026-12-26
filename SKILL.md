@@ -23,10 +23,12 @@ Map requests as follows:
 
 - `/codex-sync setup <vault>` -> `init --vault <vault>`
 - `/codex-sync current` -> `conversation select current`, then `sync`
+- `/codex-sync mode [all|selected]` -> `conversation mode [all|selected]` on this device
+- `/codex-sync exclude <current|title-or-id>` -> `conversation unselect <current|title-or-id>`
 - `/codex-sync <title-or-id>` -> `conversation select <title-or-id>`, then `sync`
 - `/codex-sync` or `/codex-sync now` -> `sync`
 - `/codex-sync status` -> `status`
-- `/codex-sync skills` -> `skills discover`, show findings, then `sync`
+- `/codex-sync skills` -> `skills discover` and `skills list` to show available and enabled collections locally
 - `/codex-sync auto` -> `daemon install`
 - `/codex-sync doctor` -> `doctor`
 - `/codex-sync audit <task>` -> `conversation audit <task>`
@@ -37,6 +39,7 @@ Map requests as follows:
 - `/codex-sync project <path>` -> `project add <path>`
 - `/codex-sync projects` -> `project list`
 - `/codex-sync project discover` -> `project discover` to list Codex Projects and their local tasks
+- `/codex-sync project pending` -> `project pending` to review local project choices
 - `/codex-sync devices` -> `device list`
 
 Always quote paths. Use `--config <path>` when operating a test or non-default profile.
@@ -46,11 +49,17 @@ Always quote paths. Use `--config <path>` when operating a test or non-default p
 1. Run `doctor` and inspect the reported Codex home, Node version, SQLite support, and common skill roots.
 2. Ask for a vault path only when one cannot be inferred. A vault is a directory already shared by Syncthing/Jianguoyun, or a checked-out private Git repository.
 3. Run `init --vault <path> --transport folder` for Syncthing/cloud folders, or `init --vault <clone-path> --transport git [--repo <private-url>]` for Git.
-4. Run `skills discover`. Register additional roots with `skills add --name <collection> --path <root>`.
-5. Select conversations explicitly. Do not sync every conversation by default.
+4. New profiles sync the Codex skills path and detected Agents and Hermes skill paths by default. Review `skills list` to see configured paths. Use `skills remove <collection>` to stop syncing a path and keep both copies. Use `skills add --name <collection> --path "<root>"` for custom paths. `skills discover` is read-only. Preserve existing choices on upgrade.
+5. New profiles default to `all`. Each sync discovers existing and new non-archived chats across projects. Use `conversation unselect <id>` for exclusions and `conversation select <id>` to restore one. If the user requests manual selection, initialize with `--conversation-mode selected`. Older profiles keep their existing scope. Use `conversation mode all` to enable automatic discovery on an existing device when requested. Review `conversation list` before the first sync.
 6. Run `sync`, review the summary, then optionally run `daemon install --minutes 5`.
 
 Never initialize a public Git repository for conversation data. Explain that vault content is plaintext at rest unless the surrounding storage is encrypted.
+
+## Continue chats in local projects
+
+Before importing changed history, ensure the receiving client has released its chat. A loaded client can retain stale context. Use `sync --json` or `pull --json`. Existing mappings, shared Syncthing project IDs and unique Git checkouts work automatically. A read-only Codex agent can search unresolved projects. This can send paths and file excerpts to a model provider. Honor requests to skip the agent with `--no-agent` or `CODEX_SYNC_NO_AGENT=1`.
+
+For each entry in `pendingProjects`, present the candidates and ask once for a project root, a custom path or deferral. Apply the choice with `project bind <key> --to "<root>"` followed by `pull`, or `project defer <key>`. Keep deferred history in the vault and let other projects proceed. Never guess by name, create a directory, clone a repository or switch branches to satisfy discovery. To revisit a deferred project, run `project pending`. If a fork needs its parent's index, resume the parent once, release the client and retry the import.
 
 ## Project folders through Syncthing
 
@@ -71,12 +80,13 @@ Manage project folders through the background CLI/API; do not open the Syncthing
 
 - Treat conversation JSONL as append-only. Publish a per-device head and advance the canonical copy only when all heads have a prefix relationship.
 - Require semantic and desktop-projection completeness in addition to valid JSON: every tool call needs a matching output, every older turn needs `task_complete` or `turn_aborted`, and repaired aborts need Codex-compatible completion fields.
-- Never export the active turn or the tool call currently running Codex Sync. When possible, publish the semantically complete prefix before the active turn as a stable checkpoint; otherwise skip the task until a healthy checkpoint exists.
+- Keep selections local through the first pending turn. Publish only history in scope through the last completed turn with matching metadata, catalog entries and reports. Never export an excluded chat, the active turn or the tool call currently running Codex Sync.
+- Close the receiving client before importing a loaded chat. An idle thread can still hold stale context in memory.
 - Quarantine incomplete local snapshots, heads, and canonical files from import or promotion while continuing independent skill/project work.
 - On divergent conversation history, preserve every head, emit a conflict, and do not invent a merged history.
 - Use three-way hashes for skills. On simultaneous edits, preserve local and remote versions as conflict copies; never silently choose one.
 - Do not propagate deletions automatically.
-- Do not edit or sync live Codex SQLite/WAL files as files. Import only the selected thread row through SQLite and copy a complete-line JSONL snapshot.
+- Keep SQLite and WAL files local. Rebuild the selected thread's index from the completed snapshot and its portable metadata.
 - Default Codex skill discovery must exclude `.system`; never add plugin cache roots as personal skill collections.
 - Stop if Git pull/rebase reports a conflict. Do not force-push or reset.
 - Store portable core metadata once and device-specific metadata under `metadata/<device>.json`; never let several devices rewrite one mutable metadata record.

@@ -21,6 +21,7 @@ vault/
     vault.json
     maintenance.json
     selections/<device>.json
+    project-catalogs/<device>.json
     device-reports/<device>.json
   conversations/<thread-id>/
     metadata.json
@@ -36,6 +37,8 @@ vault/
 Local-only state lives under `~/.codex-sync`:
 
 - `config.json`: device ID, local vault path, Codex home, sources, projects, and schedule settings;
+- `projectBindings` and `pendingProjects` in the config hold local decisions and unresolved candidates.
+- `views/<device>/<thread-hash>.json` records the source and local roots, lengths and digests of the exact shared and local prefixes.
 - `state/`: last synchronized skill hashes for three-way comparison;
 - `conflicts/conversations/`: local history backups created during explicit resolution;
 - scheduler specification and local operation lock.
@@ -44,11 +47,11 @@ Never synchronize local config or base state between devices. They contain devic
 
 ## 2. Conversation reconciliation
 
-Treat Codex rollout JSONL as append-only. Read only complete JSON records; discard an incomplete final line from a live writer snapshot.
+Treat Codex rollout JSONL as append-only. Read a snapshot once and keep byte offsets of completed turns. A partial final record stays local. Ordinary import skips that destination while the record is incomplete.
 
 Before publishing, validate syntax, event semantics, and desktop projection compatibility. Pair every `custom_tool_call`/`function_call` with its output and close every older turn with `task_complete` or `turn_aborted`. A repaired abort must match Codex's native projection shape: an associated `<turn_aborted>` developer marker followed by `reason: "interrupted"`, numeric `completed_at`, and numeric `duration_ms`. Treat calls belonging to the latest open turn as transient. Never publish that active turn; if the prefix before its `task_started` event is independently stable, publish that completed prefix as a checkpoint. This prevents long-running Goals from starving sync when a new turn starts immediately after each completion.
 
-Each device publishes its stable local snapshot to `heads/<device>.jsonl`. Reconciliation compares raw bytes:
+Each device publishes its stable local snapshot to `heads/<device>.jsonl`. Require at least one `task_started` with a matching `task_complete` and all pending calls paired with outputs of the correct kind and ID. A pause, a final answer or an interruption alone cannot advance the snapshot. Preserve the exact bytes through the last eligible record, including line endings. Older versions normalized line endings and removed empty lines. If this produces different histories, preserve both copies and inspect the conflict.
 
 - when every shorter head is a byte prefix of the longest, promote the longest to `canonical.jsonl`;
 - when any pair diverges, retain the existing canonical, preserve all heads, and write `conflict.json`;
@@ -58,13 +61,27 @@ Ignore semantically incomplete or projection-unsafe heads and canonical files. C
 
 Import only a semantically complete canonical into the platform-appropriate `~/.codex/sessions/YYYY/MM/DD` path. Update that thread in `state_5.sqlite`, `session_index.jsonl`, and an existing local desktop catalog row. Do not copy database files between devices.
 
-Keep `metadata.json` portable and stable. Store mutable device rows and local paths under `metadata/<device>.json` so Syncthing never has several writers for one metadata file.
+**Paginated forks.** Record the digest of the inherited parent range in `parentSha256`. Require the same parent ID, completed prefix, record count and digest. A path change can move the end of that range in bytes. Render the verified prefix with the parent's own mapping to calculate the local `history_base.end_byte_offset`. When a new fork originates on a mapped device, locate the same boundary in the shared parent by record count and verify the local bytes before first publication. Later parent turns lie outside this comparison.
 
-The imported `cwd` can reference a path that does not exist on the destination. The task remains readable, but project operations require an equivalent local checkout or an explicit path mapping in local config.
+On the first import of a paginated fork the local Codex history index must already cover its parent range. If needed, resume the parent once, release the client and retry. Defer missing or conflicting parents, unverified boundaries and multi-level dependencies. A loaded client can retain older context. See [Chat IDs, versions, and forks](../docs/chat-history.md).
+
+Keep `metadata.json` portable and stable. Each device writes an allowlist of portable fields to `metadata/<device>.json`. Associate the title and preview with the exported bytes using `snapshotSha256`. While a later turn runs, reuse display fields for that exact digest or derive them from the completed history. Ignore unrelated or unversioned display fields on import. Keep complete SQLite rows and live rollout paths local. Repairs update the local indexes and use the normal publication checks on the next sync.
+
+### Project paths and shared history
+
+The initial `metadata.json` records a source workspace root and device. When available it includes a separate Syncthing project folder ID and root, a normalized Git remote digest or a directory identity digest. Existing rollouts can already contain Git metadata. Keep discovery candidates and binding decisions local. Prefer a revalidated binding or path map, then the project folder, then a unique Git checkout. Incomplete searches and multiple clones need review. Never choose a checkout by branch, commit or name alone. See [finding local projects](usage.md#find-a-local-project).
+
+On import, render a device-local rollout. Map only `cwd` and `runtime_workspace_roots` in `session_meta` and `thread_settings_applied.thread_settings`. Preserve nested paths, message text, historical tool arguments, whitespace and line endings. Validate the initial directory and active settings against the real local root. Update the local indexes and associate the thread with a matching project on compatible Codex stores. Unavailable destinations stay in the vault while unrelated chats continue.
+
+Before publishing a mapped rollout, verify the local prefix against the saved digest. Recover the exact original prefix from a verified canonical or device head. Translate only newly completed settings back to the original root and check that a forward translation reproduces the local bytes. Advance the saved digests after publication. If verification fails, keep both copies and warn. A shared prefix never changes just because another device uses a longer directory name.
 
 ## 3. Selection events
 
-Store per-device selection events in `.codex-sync/selections`. Merge by `updatedAt`, with device ID as a deterministic tie-breaker. Therefore:
+The local `conversationMode` controls discovery. New profiles use `all`. Configurations created before this setting retain `selected` behavior. In `all`, each run combines indexed local chats, standard rollout files in `sessions/` and published chat directories in the vault. Skip automatic publication for archived chats, background tasks and forks that reference an explicitly excluded parent. In `selected`, only explicit selection events participate. Set the mode independently on each device.
+
+Automatic discovery never writes a selection event. Merge manual events first, then apply the local default only to IDs with no event. This lets an exclusion survive a restart, a project scan or a mode change. `pull` and standalone reports leave newly discovered local chats private until their first export. See [chat sync settings](usage.md#choose-which-chats-to-sync).
+
+Store per-device selection events in `.codex-sync/selections`. Merge by `updatedAt`, with device ID as a deterministic tie-breaker. A selection stays local until a completed snapshot exists. Share only the ID, selected flag and event timestamp under the originating device. Publish a deselection only for a previously shared ID.
 
 - keep device clocks synchronized;
 - use a unique device ID per installation;
@@ -72,6 +89,8 @@ Store per-device selection events in `.codex-sync/selections`. Merge by `updated
 - reissue select/unselect after correcting a clock skew.
 
 ## 4. Skill reconciliation
+
+At initialization, `skillSources` maps the Codex skills path and any existing standard Agents and Hermes skills paths to named directories in the vault. The Codex path can receive files even when it does not exist yet. Each sync walks the saved paths and applies the same exclusions on both sides. `skills discover` only lists candidates. Removing a path preserves both copies and upgrades keep the saved path list. See [personal skill paths](usage.md#synchronize-personal-skills).
 
 Compare local hash, vault hash, and the last successful local base hash for each relative file:
 
@@ -88,29 +107,29 @@ Case-only file or directory names are unsafe across Windows and default macOS fi
 
 ## 5. Device reports and cold start
 
-`device report` publishes content-stable evidence about platform, Node version, protocol revision, Codex Sync script SHA-256, vault, selected-task local/vault health, skill counts, scheduler state, and last-run result. A normal sync embeds that same run's result in the report before transport commit; if the transport commit fails, it rewrites the local/vault report as failed instead of leaving a false success. `device list` reads all propagated reports. Do not declare a fleet upgraded until every expected device reports the same current protocol revision and script hash.
+`device report` applies the same selection and completion checks as sync. It publishes platform, Node version, protocol revision, script SHA-256, eligible task health, registered projects, configured collection counts, scheduler state and the last run's result. Detailed warnings, errors and local paths for the vault and skill roots stay local. A normal sync includes its own result before transport commit. If that commit fails, it marks the run failed. `device list` reads all propagated reports. Verify the script hash as well as the revision on every writer. Earlier clients can still publish private metadata, and upgrades do not erase previously shared data.
 
-On a new device, the first sync usually performs this order:
+The first sync on a new device usually follows these steps.
 
-1. publish the device's initially empty or local selection state;
-2. merge remote selections;
-3. find no local rollout to export;
-4. reconcile and import canonical;
-5. pull skill files.
+1. Merge local and remote selections.
+2. Look for eligible local snapshots to export.
+3. Reconcile and import available completed histories.
+4. Publish eligible selection events and process enabled skill collections.
+5. Publish the project catalog and device report.
 
 Consequently, the first result can show `conversationsPushed: 0` and `conversationsPulled: 1`. A second sync publishes the newly imported local head. This is expected, not data loss.
 
-A report proves the explicit bootstrap reached the reporting step. To prove automatic scheduling, verify the scheduler's last result and observe a later report or head timestamp.
+`scriptSha256` covers the concatenated bytes of `codexsync.mjs`, `project-paths.mjs` and `history-paths.mjs`, in that order. A report proves the explicit bootstrap reached the reporting step. To prove automatic scheduling, verify the scheduler's last result and observe a later report or head timestamp.
 
 ## 6. Syncthing project folders
 
 Conversation/skill vault synchronization works whenever an external tool keeps the vault directory synchronized; Codex Sync does not require the Syncthing executable for this core path.
 
-The executable is required for `project`, `syncthing add-device`, rescan, and automatic project sharing. Store its device-specific executable path only in local config.
+The executable is required for Syncthing folder administration, `syncthing add-device`, rescans and automatic project sharing. Local path discovery, binding and deferral work without it. Store its device-specific executable path only in local config.
 
 Register each project as a sibling independent Syncthing folder pointing at its real path. Reject parent/child overlaps. Generate the folder ID once on the originating device; other devices accept the advertised ID and choose local paths.
 
-Project selection is also a conversation-selection boundary: `project add` selects each non-archived local thread whose `cwd` is the project root or a descendant. Per-device files under `.codex-sync/project-catalogs/` advertise the portable folder ID, local source path, Syncthing device ID, and task list without creating a shared mutable manifest. A target acceptance records an explicit source-to-local path map before importing tasks and registers the local root with Codex. Path matching is separator-aware and boundary-aware so `F:\Projects\MUON` maps safely to `/Volumes/Lab/MUON` without also matching a sibling such as `MUON-old`.
+`project add` selects each non-archived local thread whose `cwd` is the project root or a descendant unless `--no-tasks` is set. Local discovery can inspect all projects. Per-device files under `.codex-sync/project-catalogs/` list only selected tasks with completed history. Explicit folder registrations still advertise the folder ID, label, source path, ignore patterns and Syncthing device ID even when no task is shared. A target acceptance records an explicit source-to-local path map before importing tasks and registers the local root with Codex. Path matching is separator-aware and boundary-aware so `F:\Projects\MUON` maps safely to `/Volumes/Lab/MUON` without also matching a sibling such as `MUON-old`.
 
 Transport-level `.sync-conflict-*` files indicate Syncthing observed concurrent changes outside a single reconciled view. Preserve them and resolve manually before resuming automatic sync.
 
@@ -121,6 +140,8 @@ Before reconciliation, run `git pull --rebase --autostash` when an upstream exis
 Stop on any Git error. Never reset, force-push, or auto-resolve a Git conflict. Do not expose conversation data through a public repository.
 
 ## 8. Scheduler and locking
+
+In v0.3.0, a file arriving in the vault does not start an import. The [event-driven sync proposal](../docs/event-driven-sync.md) describes a future alternative to scheduled runs.
 
 Use Task Scheduler on Windows and a per-user LaunchAgent on macOS. Store the exact Node executable, skill script, and config path in the scheduler definition. Record every non-dry automatic result under local `~/.codex-sync/runs/<device>-last.json`.
 

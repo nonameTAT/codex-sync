@@ -22,7 +22,7 @@ Meet these conditions before bootstrap:
 - Install Node.js 22 or newer and make `node` available in the interactive shell.
 - Launch Codex at least once when possible so `~/.codex` and `state_5.sqlite` exist. Codex Sync can still copy a session without the database, but Codex may need one restart to backfill its sidebar index.
 - Create or accept one shared vault folder. Different local paths are normal; the Syncthing folder ID must be the same.
-- Wait until the vault reports fully synchronized before running a new-device bootstrap. The file `skills/codex/codex-sync/SKILL.md` must exist locally.
+- Wait until the vault reports fully synchronized before running a new-device bootstrap. For the vault bootstrap scripts, stage the management package separately at `skills/codex/codex-sync/`. You can also install it locally on each device and run `init` there.
 - Give every machine a unique stable device name such as `win-a`, `win-b`, or `macos`.
 - Keep system clocks synchronized because selection events use last-writer-wins timestamps.
 - Use a private Git repository or trusted encrypted storage. Vault content is plaintext at rest.
@@ -47,22 +47,27 @@ Keep the transport paused if any earlier client or scheduler may still write. Re
 
 | Starting condition | Correct entry point | Expected first result |
 | --- | --- | --- |
-| Empty vault, first device | Install the skill locally, then run `init` | Personal skills push into the new vault; no tasks move until selected. |
-| Populated vault, completely new device | Run the vault bootstrap script | Skill installs locally, config initializes, selected tasks and skills pull, scheduler optionally installs. |
+| Empty vault, first device | Install the management skill locally, then run `init` | The first sync publishes completed history from ordinary non-archived chats and files from the default personal skill paths. |
+| Populated vault, completely new device | Run the vault bootstrap script | The script installs the management skill and syncs chats and personal skills in both directions. |
 | Populated vault, Codex never launched | Prefer launching Codex once, then bootstrap | Session files import; if no state DB existed, restart Codex once for indexing. |
 | Existing Codex Sync config with a wrong or old vault path | Run the current bootstrap or `vault use` | Config changes to the supplied local path without copying another device's config. |
 | Reinstalled OS with an existing synchronized vault | Treat as a new device; choose a new unique device ID | Vault content pulls; old device report remains historical until manually retired. |
 | Vault path is offline, unmapped, or partially synchronized | Stop and restore/mount/synchronize it first | Do not initialize against an empty placeholder directory. |
-| Existing local skills differ from the vault | Back up if desired, then bootstrap | Three-way state is new; differing same-path files are preserved as conflicts, not overwritten. |
+| Existing local skills differ from the vault | Review `skills list` before syncing | On first sync of the collection, differing same-path files are preserved as conflicts. |
 | Private Git transport | Clone or let `init --repo` clone first | Pull/rebase precedes every reconciliation; commits push only with an upstream. |
 
 ## 3. First device and empty vault
 
-Install **Codex Sync** into the first device's Codex Skill root, then run its `codexsync` entry point:
+Install **Codex Sync** into the first device's Codex Skill root. New configurations default to `all`. Review the local chat list before syncing. Use `conversation unselect <id>` for individual exclusions. If you want manual selection, add `--conversation-mode selected` to `init`.
+
+**Both vault bootstrap scripts run sync immediately.** New profiles include personal skills by default. To limit the first upload, run `init`, review `skills list` and use `skills remove <name>` for any private directory before invoking the bootstrap script. An upgrade preserves the existing paths and chat mode. Older configurations use `selected` until you run `conversation mode all` on the device.
+
+Install the complete `scripts/` directory on every writer before enabling mapped histories. Keep each device's local `views/` directory beside its config. An older writer can mistake paths in the local copy for a different history. Stop the receiving client before importing changes. To skip model-assisted project search, set `CODEX_SYNC_NO_AGENT=1` in the environment used by the bootstrap and any scheduled task. See [finding local projects](usage.md#find-a-local-project).
 
 ```text
 node <skill-dir>/scripts/codexsync.mjs init --vault "<local-shared-path>" --transport folder --device <unique-id>
-node <skill-dir>/scripts/codexsync.mjs skills discover
+node <skill-dir>/scripts/codexsync.mjs conversation list
+node <skill-dir>/scripts/codexsync.mjs skills list
 node <skill-dir>/scripts/codexsync.mjs sync --dry-run
 node <skill-dir>/scripts/codexsync.mjs sync
 node <skill-dir>/scripts/codexsync.mjs daemon install --minutes 5
@@ -70,7 +75,9 @@ node <skill-dir>/scripts/codexsync.mjs device report
 node <skill-dir>/scripts/codexsync.mjs doctor
 ```
 
-Select a harmless task with `$codex-sync current`, run another sync, and confirm that `vault/conversations/<thread-id>/canonical.jsonl` exists.
+Complete a harmless turn in a new chat, run another sync and confirm that `vault/conversations/<thread-id>/canonical.jsonl` exists.
+
+With the default Codex path, the first sync copies the installed management skill into `<vault>/skills/codex/codex-sync/`. If you excluded that path, copy the trusted package containing `SKILL.md`, `package.json` and `scripts/` there before using the bootstrap scripts below. See [personal skill paths](usage.md#synchronize-personal-skills).
 
 For Syncthing, register the vault once as an independent folder and share that same folder ID with every target device. Do not nest separately registered projects inside the vault.
 
@@ -148,7 +155,7 @@ sh "<vault>/skills/codex/codex-sync/scripts/bootstrap-codex-sync.sh" \
 
 The bootstrap now handles both a missing config and an existing config whose vault path changed.
 
-Register Hermes after the first bootstrap when that root exists:
+If you installed Hermes after the first bootstrap, register its new path.
 
 ```sh
 node --no-warnings "$HOME/.codex/skills/codex-sync/scripts/codexsync.mjs" \
@@ -312,6 +319,7 @@ Complete every item:
 | Bootstrap file is missing | Wrong local vault path or incomplete Syncthing download | Read Syncthing's actual Folder Path, wait for 100%, then search for the script. |
 | Config is missing | Normal cold start | Run the bootstrap; do not copy another device's config. |
 | Config points at an old path | Drive letter or mount point changed | Rerun the current bootstrap or use `vault use`. |
+| A chat is waiting for a local checkout | The destination is missing or several clones match | Run `project pending`, use `project bind <key> --to "<root>"` if needed and retry `pull`. |
 | `Syncthing executable was not found` but doctor is otherwise OK | The vault is already managed externally, but Codex Sync cannot call Syncthing CLI | Core conversation/skill sync still works. Configure the executable only for project/device automation. |
 | First sync pulls but does not push a conversation | New device had no local rollout at export time | Run sync again or wait for the scheduler; the second run publishes its head. |
 | Task is on disk but absent from sidebar | Codex was open during import, state DB was absent, or UI has not refreshed | Run doctor, verify `indexedInStateDb`, then restart Codex once. |

@@ -11,7 +11,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --no-warnings scripts/test-codexsync.mjs",
+    "test": "node --no-warnings scripts/test-codexsync.mjs && node --no-warnings --test scripts/test-boundaries.mjs scripts/test-history-paths.mjs scripts/test-project-paths.mjs",
+    "test:app-server": "node --no-warnings scripts/integration/loaded-chat.mjs --baseline && node --no-warnings scripts/integration/publication.mjs && node --no-warnings scripts/integration/project-paths.mjs",
     "privacy:scan": "node scripts/check-repo-hygiene.mjs",
     "docs:check": "node scripts/check-docs.mjs",
     "check": "npm run privacy:scan && npm run docs:check && npm test"

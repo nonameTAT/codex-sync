@@ -12,7 +12,11 @@ Before every push or release, run `npm run privacy:scan`. If a credential has al
 
 ## Data model
 
-Codex Sync is a local-first synchronization tool. It reads selected Codex rollout files and user-configured skill roots, then writes sanitized protocol state into a user-controlled vault.
+New Codex Sync profiles share completed history from all ordinary non-archived chats across projects by default. This includes chats created before setup. Review `codexsync conversation list` and exclude private chats with `codexsync conversation unselect <id>` before the first sync. For manual selection, initialize with `--conversation-mode selected`. Older profiles keep manual selection until switched.
+
+New profiles also sync the Codex skills directory and detected Agents and Hermes skill directories by default. This includes scripts and supporting files. Review `codexsync skills list` and use `codexsync skills remove <name>` to keep a directory local before the first sync. Both bootstrap scripts sync immediately, so configure exclusions before running them. Upgrades preserve existing paths and exclusions.
+
+Project discovery can invoke an ephemeral read-only Codex CLI agent during `pull` and `sync`, including unattended runs. The request lists project names, relative subdirectories and local search roots. It omits chat text, thread IDs and raw remotes. The model provider may see paths and files the agent inspects. The agent ignores the user's Codex configuration and can use the default provider and local authentication. To keep discovery entirely local, set `CODEX_SYNC_NO_AGENT=1` in the environment of the bootstrap, CLI or scheduled task, or pass `--no-agent` to a single sync or pull.
 
 The vault may contain plaintext conversation bodies and source code. Codex Sync does not encrypt the vault. Use encrypted disks, trusted Syncthing peers, or a private Git repository with appropriate access controls.
 

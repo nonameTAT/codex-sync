@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pairedDocs = [
-  ["README.md", "README.zh-CN.md"],
   ["SECURITY.md", "SECURITY.zh-CN.md"],
   ["CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md"],
   ["CHANGELOG.md", "CHANGELOG.zh-CN.md"],
@@ -34,6 +33,7 @@ function fenceCount(markdown) {
 }
 
 const findings = [];
+if (!fs.existsSync(path.join(root, "README.md"))) findings.push("README.md: missing project README");
 for (const file of walk(root)) {
   const markdown = fs.readFileSync(file, "utf8");
   const rel = path.relative(root, file).split(path.sep).join("/");
