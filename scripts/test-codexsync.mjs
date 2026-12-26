@@ -6,12 +6,20 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite");
-const CLI = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(?:[A-Za-z]:)/, (m) => m.slice(1))), "codexsync.mjs");
+const CLI = fileURLToPath(new URL("./codexsync.mjs", import.meta.url));
 const SKILL_ROOT = path.dirname(path.dirname(CLI));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sync-e2e-"));
+// Keep discovery, bootstrap and all subprocesses away from real user homes.
+process.env.HOME = process.env.USERPROFILE = root;
+process.env.CODEX_HOME = path.join(root, "default-home");
+process.env.CODEX_SYNC_HOME = path.join(root, "default-sync");
+process.env.CODEX_SYNC_NO_AGENT = "1";
+delete process.env.CODEX_SYNC_PROJECT_ROOTS;
+delete process.env.CODEX_SYNC_CONFIG;
 const vault = path.join(root, "vault");
 const id = "019f0000-0000-7000-8000-000000000001";
 const damagedId = "019f0000-0000-7000-8000-000000000002";
@@ -78,7 +86,9 @@ function createThread(homeInfo) {
   const rollout = path.join(homeInfo.sessionDir, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
   const lines = [
     record("session_meta", { id, timestamp: "2026-01-01T00:00:00.000Z", cwd: path.join(root, "project"), originator: "test", cli_version: "1.0", source: "cli", model_provider: "openai" }),
+    record("event_msg", { type: "task_started", turn_id: "first" }),
     record("event_msg", { type: "user_message", message: "portable hello" }),
+    record("event_msg", { type: "task_complete", turn_id: "first" }),
   ];
   fs.writeFileSync(rollout, `${lines.join("\n")}\n`);
   const db = new DatabaseSync(path.join(homeInfo.home, "state_5.sqlite"));
@@ -90,7 +100,14 @@ function createThread(homeInfo) {
 }
 
 function append(file, message) {
-  fs.appendFileSync(file, `${record("event_msg", { type: "user_message", message }, new Date().toISOString())}\n`);
+  const timestamp = new Date().toISOString();
+  const turn_id = "turn-" + message;
+  fs.appendFileSync(file, [
+    record("event_msg", { type: "task_started", turn_id }, timestamp),
+    record("event_msg", { type: "user_message", message }, timestamp),
+    record("event_msg", { type: "task_complete", turn_id }, timestamp),
+    "",
+  ].join("\n"));
 }
 
 function findRollout(home, targetId = id) {
@@ -155,7 +172,9 @@ try {
   assert.ok(pullB.skillFilesPulled >= 1);
   const rolloutB = findRollout(b.home);
   assert.ok(rolloutB);
-  assert.equal(fs.readFileSync(rolloutB, "utf8"), fs.readFileSync(rolloutA, "utf8"));
+  const importedLines = fs.readFileSync(rolloutB, "utf8").split("\n");
+  assert.equal(JSON.parse(importedLines[0]).payload.cwd, mappedProject);
+  assert.deepEqual(importedLines.slice(1), fs.readFileSync(rolloutA, "utf8").split("\n").slice(1));
   assert.equal(fs.readFileSync(path.join(b.home, "skills", "portable-skill", "SKILL.md"), "utf8"), "version a1\n");
   const reportB = JSON.parse(fs.readFileSync(path.join(vault, ".codex-sync", "device-reports", "mac-b.json"), "utf8"));
   assert.equal(reportB.selectedConversations[0].rolloutExists, true);
@@ -252,6 +271,9 @@ try {
   const skippedDamaged = run(["sync", "--config", damagedConfigA]);
   assert.ok(skippedDamaged.conversationsSkipped >= 1);
   assert.ok(!fs.existsSync(path.join(damagedVault, "conversations", damagedId, "heads", "win-c.jsonl")));
+  // Simulate an older writer advertising a selection and an incomplete head.
+  fs.writeFileSync(path.join(damagedVault, ".codex-sync", "selections", "legacy.json"),
+    JSON.stringify({ deviceId: "legacy", conversations: { [damagedId]: { selected: true, updatedAt: "2025-01-01T00:00:00Z" } } }));
 
   const damagedConversationRoot = path.join(damagedVault, "conversations", damagedId);
   fs.mkdirSync(path.join(damagedConversationRoot, "heads"), { recursive: true });
@@ -322,6 +344,7 @@ try {
       "-Vault", bootstrapVault, "-Device", "bootstrap-win", "-CodexHome", bootstrapHome.home, "-Config", bootstrapConfig,
     ], { stdio: "ignore", env: { ...process.env, NODE_NO_WARNINGS: "1" } });
     assert.ok(fs.existsSync(bootstrapConfig));
+    assert.deepEqual(JSON.parse(fs.readFileSync(bootstrapConfig, "utf8")).skillSources.map(source => source.path), [path.join(bootstrapHome.home, "skills")]);
     assert.ok(fs.existsSync(path.join(bootstrapHome.home, "skills", "codex-sync", "scripts", "codexsync.mjs")));
     const bootstrapLastRun = JSON.parse(fs.readFileSync(path.join(path.dirname(bootstrapConfig), "runs", "bootstrap-win-last.json"), "utf8"));
     assert.equal(bootstrapLastRun.ok, true);
@@ -350,7 +373,7 @@ try {
   assert.equal(relocation.action, "vault-updated");
   assert.ok(fs.existsSync(path.join(relocatedVault, "skills", "codex", "git-skill", "SKILL.md")));
 
-  console.log(JSON.stringify({ ok: true, root, checks: 70, projectDiscovery: true, projectTaskSelection: true, projectCatalogs: true, projectPathMapping: true, deviceReports: true, noOpWrites: true, stableActiveCheckpoint: true, extendedWindowsPath: true, semanticRepair: true, legacyAbortRepair: true, unsafeCanonicalQuarantine: true, activeTurnProtection: true, perDeviceMetadata: true, desktopCatalogImport: true, maintenanceMode: true, maintenanceBootstrap: process.platform === "win32", folderTransport: true, gitTransport: true, vaultRelocation: true, conversationImport: true, skillThreeWay: true, conflictRecovery: true, daemonPreview: true }, null, 2));
+  console.log(JSON.stringify({ ok: true, root, projectDiscovery: true, projectTaskSelection: true, projectCatalogs: true, projectPathMapping: true, deviceReports: true, noOpWrites: true, stableActiveCheckpoint: true, extendedWindowsPath: true, semanticRepair: true, legacyAbortRepair: true, unsafeCanonicalQuarantine: true, activeTurnProtection: true, perDeviceMetadata: true, desktopCatalogImport: true, maintenanceMode: true, maintenanceBootstrap: process.platform === "win32", folderTransport: true, gitTransport: true, vaultRelocation: true, conversationImport: true, skillThreeWay: true, conflictRecovery: true, daemonPreview: true }, null, 2));
 } catch (error) {
   console.error(`E2E FAILED; artifacts kept at ${root}`);
   throw error;

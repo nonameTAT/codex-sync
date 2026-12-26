@@ -12,7 +12,11 @@
 
 ## 数据模型
 
-Codex Sync 是本地优先的同步工具。它读取已选择的 Codex rollout 文件与用户配置的 Skill 根目录，然后将经过协议约束的状态写入用户控制的 vault。
+新配置默认同步所有项目中未归档的普通聊天，包括安装前已有的聊天，只发布已完成的历史。首次同步前可运行 `codexsync conversation list` 查看范围，用 `codexsync conversation unselect <id>` 排除私密聊天。如需手动选择，初始化时加上 `--conversation-mode selected`。旧配置在主动切换前保留手选模式。
+
+新配置也默认同步 Codex 的个人 Skills 目录，以及初始化时检测到的 Agents 和 Hermes Skills 目录，包括其中的脚本和配套文件。首次同步前可用 `codexsync skills list` 查看路径，用 `codexsync skills remove <名称>` 排除整个目录。两个引导脚本都会立即执行同步，如需排除目录，请在运行脚本前先配置好。升级会保留原有路径和排除项。
+
+在 `pull` 和 `sync` 期间，包括无人值守的任务，自动发现项目可能会调用临时的只读 Codex CLI agent。请求中包含项目名、相对子目录和本机搜索目录，不附带聊天正文、聊天 ID 或原始 Git 远端地址。模型服务商可能看到路径以及 agent 查看过的文件。该调用忽略用户的 Codex 配置，可能使用默认模型服务商和本机登录凭据。如需让搜索完全在本机完成，请在引导脚本、CLI 或定时任务的运行环境中设置 `CODEX_SYNC_NO_AGENT=1`，也可为单次同步或拉取加上 `--no-agent`。
 
 Vault 可能包含明文会话正文与源码。Codex Sync 不加密 vault。请使用加密磁盘、可信 Syncthing 对等设备或具备适当访问控制的私有 Git 仓库。
 

@@ -3,9 +3,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline/promises";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { ProjectResolver, beneath, directory, mappedPath, pathKey, projectDecision } from "./project-paths.mjs";
+import { HistoryDeferred, checkWorkspace, makeView, readView, restoreShared, translateHistory, viewFile } from "./history-paths.mjs";
 
 const require = createRequire(import.meta.url);
 const SCRIPT_PATH = path.resolve(process.argv[1]);
@@ -51,7 +54,7 @@ function parseArgs(argv) {
       continue;
     }
     const [rawKey, inline] = value.slice(2).split(/=(.*)/s, 2);
-    if (["json", "dry-run", "quiet", "force", "no-sync", "help", "all", "no-tasks", "register", "no-register"].includes(rawKey)) {
+    if (["json", "dry-run", "quiet", "force", "no-sync", "help", "all", "no-tasks", "register", "no-register", "no-agent"].includes(rawKey)) {
       options[rawKey] = inline === undefined ? true : inline !== "false";
       continue;
     }
@@ -151,81 +154,99 @@ function safeJoin(root, relative) {
   return result;
 }
 
-function completeJsonlSnapshot(file) {
-  const raw = fs.readFileSync(file);
-  const text = raw.toString("utf8");
-  const parts = text.split("\n");
-  const complete = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    const line = parts[i].endsWith("\r") ? parts[i].slice(0, -1) : parts[i];
-    if (!line) continue;
-    try {
-      JSON.parse(line);
-      complete.push(line);
-    } catch (error) {
-      const isLast = i === parts.length - 1;
-      if (!isLast) throw new CodexSyncError(`Invalid JSONL before final line in ${file}: ${error.message}`);
-    }
-  }
-  if (!complete.length) throw new CodexSyncError(`No complete JSONL records in ${file}`);
-  return Buffer.from(`${complete.join("\n")}\n`, "utf8");
-}
-
-function auditJsonlBuffer(buffer) {
-  const lines = buffer.toString("utf8").split(/\r?\n/).filter(Boolean);
+function auditJsonlBuffer(buffer, expectedId) {
   const calls = new Map();
-  const outputs = new Set();
-  const startedTurns = [];
+  const pendingTurns = new Set();
   const startedTurnEvents = [];
-  const closedTurns = new Set();
-  const latestTurnAbortEvents = new Map();
+  const unsafeAborts = new Map();
+  let lines = 0;
+  let completedBytes = 0;
+  let partialTail = false;
+  let awaitingOutputs = false;
+  let invalidToolPair = false;
   let finalAnswers = 0;
   let userMessages = 0;
   let lastTimestamp = null;
-  for (let index = 0; index < lines.length; index += 1) {
-    const event = JSON.parse(lines[index]);
+  for (let offset = 0; offset < buffer.length;) {
+    const lf = buffer.indexOf(10, offset);
+    const line = buffer.toString("utf8", offset, lf < 0 ? buffer.length : lf);
+    offset = lf < 0 ? buffer.length : lf + 1;
+    if (!line || line === "\r") continue;
+    let event;
+    try { event = JSON.parse(line); }
+    catch {
+      if (lf >= 0) throw new CodexSyncError(`Invalid JSONL record ${lines + 1}`);
+      partialTail = true;
+      break;
+    }
+    lines += 1;
     const payload = event.payload ?? {};
+    if (lines === 1 && (event.type !== "session_meta" || !payload.id || (expectedId && payload.id !== expectedId))) {
+      throw new CodexSyncError("Missing or mismatched session metadata.");
+    }
     lastTimestamp = event.timestamp ?? lastTimestamp;
     const turnId = payload.turn_id ?? payload.internal_chat_message_metadata_passthrough?.turn_id ?? null;
+    const output = payload.type === "custom_tool_call_output" || payload.type === "function_call_output";
+    if (!output) awaitingOutputs = false;
     if (event.type === "event_msg" && payload.type === "task_started" && payload.turn_id) {
-      startedTurns.push(payload.turn_id);
-      startedTurnEvents.push({ turnId: payload.turn_id, line: index + 1, startedAt: payload.started_at ?? null });
+      pendingTurns.add(payload.turn_id);
+      startedTurnEvents.push({ turnId: payload.turn_id, line: lines, startedAt: payload.started_at ?? null });
     }
     if (event.type === "event_msg" && ["task_complete", "turn_aborted"].includes(payload.type) && payload.turn_id) {
-      closedTurns.add(payload.turn_id);
+      const started = pendingTurns.delete(payload.turn_id);
+      awaitingOutputs = started && payload.type === "task_complete" && pendingTurns.size === 0;
       if (payload.type === "turn_aborted") {
-        latestTurnAbortEvents.set(payload.turn_id, {
+        const abort = {
           turnId: payload.turn_id,
-          line: index + 1,
+          line: lines,
           reason: payload.reason ?? null,
           completedAt: payload.completed_at ?? null,
           durationMs: payload.duration_ms ?? null,
           projectionCompatible: payload.reason === "interrupted"
             && Number.isFinite(payload.completed_at)
             && Number.isFinite(payload.duration_ms),
-        });
+        };
+        if (abort.projectionCompatible) unsafeAborts.delete(payload.turn_id);
+        else unsafeAborts.set(payload.turn_id, abort);
       }
     }
-    if ((payload.type === "custom_tool_call" || payload.type === "function_call") && payload.call_id) {
-      calls.set(payload.call_id, { callId: payload.call_id, kind: payload.type, line: index + 1, turnId });
+    if (payload.type === "custom_tool_call" || payload.type === "function_call") {
+      if (!payload.call_id || calls.has(payload.call_id)) invalidToolPair = true;
+      else calls.set(payload.call_id, {
+        callId: payload.call_id, kind: payload.type, line: lines,
+        turnId: turnId ?? (pendingTurns.size === 1 ? pendingTurns.values().next().value : null),
+      });
+    } else if (output) {
+      const call = calls.get(payload.call_id);
+      if (!call || payload.type !== call.kind + "_output" || (call.turnId && turnId && call.turnId !== turnId)) {
+        invalidToolPair = true;
+      } else calls.delete(payload.call_id);
     }
-    if ((payload.type === "custom_tool_call_output" || payload.type === "function_call_output") && payload.call_id) outputs.add(payload.call_id);
+    // A matching close is positive evidence of completion. A quiet file, a
+    // header alone or a final answer without the close never advances this cut.
+    if (awaitingOutputs && !calls.size && !invalidToolPair && !unsafeAborts.size) {
+      completedBytes = offset;
+      awaitingOutputs = false;
+    }
     if (payload.phase === "final_answer") finalAnswers += 1;
     if (payload.type === "user_message" || (payload.type === "message" && payload.role === "user")) userMessages += 1;
   }
-  const danglingCalls = [...calls.values()].filter((item) => !outputs.has(item.callId));
-  const openTurns = startedTurns.filter((turnId) => !closedTurns.has(turnId));
-  const latestTurnId = startedTurns.at(-1) ?? null;
+  const danglingCalls = [...calls.values()];
+  const openTurns = [...pendingTurns];
+  const latestTurnId = startedTurnEvents.at(-1)?.turnId ?? null;
   const staleOpenTurns = openTurns.filter((turnId) => turnId !== latestTurnId);
   const activeDanglingCalls = danglingCalls.filter((item) => latestTurnId && item.turnId === latestTurnId && openTurns.includes(latestTurnId));
-  const tailDanglingCalls = danglingCalls.filter((item) => item.line === lines.length);
+  const tailDanglingCalls = danglingCalls.filter((item) => item.line === lines);
   const persistentDanglingCalls = danglingCalls.filter((item) => !activeDanglingCalls.some((active) => active.callId === item.callId));
-  const projectionUnsafeAbortEvents = [...latestTurnAbortEvents.values()].filter((item) => !item.projectionCompatible);
+  const projectionUnsafeAbortEvents = [...unsafeAborts.values()];
   return {
-    lines: lines.length,
+    lines,
     bytes: buffer.length,
     sha256: hashBuffer(buffer),
     lastTimestamp,
+    completedBytes,
+    partialTail,
+    invalidToolPair,
     finalAnswers,
     userMessages,
     startedTurnEvents,
@@ -237,29 +258,20 @@ function auditJsonlBuffer(buffer) {
     openTurns,
     staleOpenTurns,
     latestTurnId,
-    semanticOk: persistentDanglingCalls.length === 0 && staleOpenTurns.length === 0 && projectionUnsafeAbortEvents.length === 0,
-    stable: danglingCalls.length === 0 && openTurns.length === 0 && projectionUnsafeAbortEvents.length === 0,
+    semanticOk: !invalidToolPair && persistentDanglingCalls.length === 0 && staleOpenTurns.length === 0 && projectionUnsafeAbortEvents.length === 0,
+    stable: completedBytes > 0 && completedBytes === buffer.length,
   };
 }
 
 function auditJsonlFile(file) {
-  const snapshot = completeJsonlSnapshot(file);
-  return { file: normalizeFsPath(file), ...auditJsonlBuffer(snapshot) };
+  return { file: normalizeFsPath(file), ...auditJsonlBuffer(fs.readFileSync(file)) };
 }
 
-function stableConversationSnapshot(file) {
-  const full = completeJsonlSnapshot(file);
-  const fullAudit = auditJsonlBuffer(full);
-  if (fullAudit.stable) return { snapshot: full, audit: fullAudit, checkpoint: false };
-  if (fullAudit.openTurns.length !== 1 || fullAudit.staleOpenTurns.length) return { snapshot: null, audit: fullAudit, checkpoint: false };
-  const currentTurnId = fullAudit.openTurns[0];
-  const start = [...fullAudit.startedTurnEvents].reverse().find((item) => item.turnId === currentTurnId);
-  if (!start || start.line <= 1) return { snapshot: null, audit: fullAudit, checkpoint: false };
-  const lines = full.toString("utf8").split(/\r?\n/).filter(Boolean);
-  const checkpoint = Buffer.from(`${lines.slice(0, start.line - 1).join("\n")}\n`, "utf8");
-  const checkpointAudit = auditJsonlBuffer(checkpoint);
-  if (!checkpointAudit.stable) return { snapshot: null, audit: fullAudit, checkpointAudit, checkpoint: false };
-  return { snapshot: checkpoint, audit: fullAudit, checkpointAudit, checkpoint: true };
+function stableConversationSnapshot(file, id) {
+  const raw = fs.readFileSync(file);
+  const audit = auditJsonlBuffer(raw, id);
+  if (!audit.completedBytes) return { snapshot: null, audit };
+  return { snapshot: raw.subarray(0, audit.completedBytes), audit, checkpoint: !audit.stable };
 }
 
 function walkFiles(root, excludes = []) {
@@ -303,12 +315,20 @@ function configPath(options = {}) {
   return expandPath(options.config ?? process.env.CODEX_SYNC_CONFIG ?? path.join(CONFIG_ROOT, "config.json"));
 }
 
+function conversationMode(value) {
+  if (!["all", "selected"].includes(value)) throw new CodexSyncError("Conversation mode must be all or selected.");
+  return value;
+}
+
 function loadConfig(options = {}) {
   const file = configPath(options);
   const config = readJson(file);
   if (config.version !== FORMAT_VERSION) throw new CodexSyncError(`Unsupported config version ${config.version}`);
   config.vault = expandPath(config.vault);
   config.codexHome = expandPath(config.codexHome);
+  // Older installations may already have unattended writers. Keep their scope on upgrade.
+  config.conversationMode = conversationMode(config.conversationMode ?? "selected");
+  config.conversations ??= {};
   config.skillSources = (config.skillSources ?? []).map((item) => ({ ...item, path: expandPath(item.path) }));
   Object.defineProperty(config, "_configFile", { value: file, enumerable: false, writable: true });
   return { config, file };
@@ -330,7 +350,7 @@ function deviceId(requested) {
   return `${host}-${crypto.randomBytes(3).toString("hex")}`;
 }
 
-function commonSkillRoots(codexHome) {
+function commonSkillRoots(codexHome, { includeMissingCodex = false } = {}) {
   const candidates = [
     { name: "codex", path: path.join(codexHome, "skills"), excludes: [".system"] },
     { name: "agents", path: path.join(os.homedir(), ".agents", "skills"), excludes: [] },
@@ -338,8 +358,12 @@ function commonSkillRoots(codexHome) {
     { name: "hermes-config", path: path.join(os.homedir(), ".config", "hermes", "skills"), excludes: [] },
     { name: "hermes-macos", path: path.join(os.homedir(), "Library", "Application Support", "Hermes", "skills"), excludes: [] },
   ];
-  return candidates.filter((item, index) => fs.existsSync(item.path)
-    && candidates.findIndex((other) => path.resolve(other.path) === path.resolve(item.path)) === index);
+  return candidates.filter((item, index) => {
+    const stat = fs.statSync(item.path, { throwIfNoEntry: false });
+    // A fresh Codex home can receive its first skills on pull.
+    if (!stat) return includeMissingCodex && item.name === "codex";
+    return stat.isDirectory() && candidates.findIndex(other => normalizedPath(other.path) === normalizedPath(item.path)) === index;
+  });
 }
 
 function sqliteApi() {
@@ -367,7 +391,9 @@ function listThreads(codexHome) {
   const db = openDatabase(dbFile, true);
   if (db) {
     try {
-      return db.prepare("SELECT id,title,rollout_path,created_at,updated_at,cwd,archived FROM threads ORDER BY updated_at DESC").all();
+      const columns = new Set(db.prepare("PRAGMA table_info(threads)").all().map(column => column.name));
+      const source = columns.has("source") ? "source" : "NULL AS source";
+      return db.prepare(`SELECT id,title,rollout_path,created_at,updated_at,cwd,archived,${source} FROM threads ORDER BY updated_at DESC`).all();
     } finally { db.close(); }
   }
   const index = path.join(codexHome, "session_index.jsonl");
@@ -386,18 +412,24 @@ function findRollout(codexHome, id) {
       if (rolloutPath && fs.existsSync(rolloutPath)) return rolloutPath;
     } finally { db.close(); }
   }
+  for (const file of sessionFiles(codexHome)) {
+    if (file.endsWith(`${id}.jsonl`)) return file;
+  }
+  return null;
+}
+
+function* sessionFiles(codexHome) {
   const sessions = path.join(codexHome, "sessions");
-  if (!fs.existsSync(sessions)) return null;
+  if (!fs.existsSync(sessions)) return;
   const stack = [sessions];
   while (stack.length) {
     const dir = stack.pop();
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) stack.push(full);
-      else if (entry.isFile() && entry.name.endsWith(`${id}.jsonl`)) return full;
+      else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield full;
     }
   }
-  return null;
 }
 
 function threadRow(codexHome, id) {
@@ -408,8 +440,10 @@ function threadRow(codexHome, id) {
 }
 
 function firstEventMetadata(snapshot) {
-  const first = snapshot.toString("utf8").split("\n").find(Boolean);
-  const parsed = JSON.parse(first);
+  let start = 0;
+  while (snapshot[start] === 10 || snapshot[start] === 13) start++;
+  const end = snapshot.indexOf(10, start);
+  const parsed = JSON.parse(snapshot.subarray(start, end < 0 ? undefined : end));
   return { timestamp: parsed.timestamp, ...(parsed.payload ?? {}) };
 }
 
@@ -429,43 +463,75 @@ function resolveThread(config, selector) {
   throw new CodexSyncError(`Ambiguous thread selector (${matches.length} matches): ${matches.slice(0, 5).map((x) => `${x.id} ${x.title ?? x.thread_name}`).join(" | ")}`);
 }
 
-function applyPathMaps(value, maps = []) {
-  if (!value) return value;
-  const portableValue = stripWindowsExtendedPrefix(String(value)).replaceAll("\\", "/").replace(/\/+$/, "");
-  const ordered = [...maps].sort((a, b) => String(b.from).length - String(a.from).length);
-  for (const mapping of ordered) {
-    const from = stripWindowsExtendedPrefix(String(mapping.from)).replaceAll("\\", "/").replace(/\/+$/, "");
-    const lowerValue = portableValue.toLowerCase();
-    const lowerFrom = from.toLowerCase();
-    if (lowerValue !== lowerFrom && !lowerValue.startsWith(`${lowerFrom}/`)) continue;
-    const suffix = portableValue.slice(from.length).replace(/^\/+/, "");
-    return suffix ? path.join(expandPath(String(mapping.to)), ...suffix.split("/")) : expandPath(String(mapping.to));
-  }
-  return value;
+function storedProjectRoots(db) {
+  if (!db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_roots'").get()) return [];
+  return db.prepare("SELECT project_id AS projectId, path FROM project_roots").all();
 }
 
-function ensureThreadIndex(codexHome, metadata, rolloutPath, dryRun = false) {
+function projectForThread(db, metadata, cwd) {
+  const root = metadata.localProjectRoot;
+  if (!root || !beneath(root, cwd)) return null;
+  const known = storedProjectRoots(db).filter(r => beneath(r.path, cwd)).sort((a, b) => b.path.length - a.path.length);
+  if (known.length) {
+    const longest = known.filter(r => r.path.length === known[0].path.length);
+    return longest.length === 1 ? longest[0].projectId : null;
+  }
+  // Only create a project for an actual mapping on a compatible Codex store.
+  if (!metadata.createProject || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='projects'").get()
+    || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='project_roots'").get()) return null;
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  db.prepare("INSERT INTO projects (id,name,position,created_at_ms,updated_at_ms) SELECT ?,?,coalesce(max(position),-1)+1,?,? FROM projects")
+    .run(id, path.basename(root), now, now);
+  db.prepare("INSERT INTO project_roots (project_id,position,path) VALUES (?,0,?)").run(id, root);
+  return id;
+}
+
+// A full sync can import thousands of threads. Apply the index changes in one
+// pass, preserving unrelated records and the order of already indexed chats.
+function writeSessionIndex(codexHome, updates) {
+  if (!updates.size) return;
+  const file = path.join(codexHome, "session_index.jsonl");
+  const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean) : [];
+  const pending = new Map(updates);
+  const next = [];
+  for (const line of lines) {
+    let item;
+    try { item = JSON.parse(line); } catch { next.push(line); continue; }
+    if (!updates.has(item?.id)) next.push(line);
+    else if (pending.has(item.id)) {
+      const update = pending.get(item.id);
+      next.push(update.preserve ? line : JSON.stringify({ ...item, ...update.entry }));
+      pending.delete(item.id);
+    }
+  }
+  for (const { entry } of pending.values()) next.push(JSON.stringify(entry));
+  atomicWrite(file, `${next.join("\n")}\n`);
+}
+
+function ensureThreadIndex(codexHome, metadata, rolloutPath, dryRun = false, indexUpdates) {
   const row = metadata.row ?? {};
   const id = metadata.id;
   const created = Number(row.created_at ?? Math.floor(Date.parse(metadata.createdAt ?? nowIso()) / 1000));
-  const updated = Number(row.updated_at ?? created);
+  const updated = Number(row.updated_at ?? (metadata.updatedAt ? Math.floor(Date.parse(metadata.updatedAt) / 1000) : created));
   const title = String(metadata.title ?? row.title ?? id).trim() || id;
   const values = {
     id,
     rollout_path: normalizeFsPath(rolloutPath),
     created_at: created,
     updated_at: updated,
-    source: row.source ?? "cli",
+    source: row.source ?? metadata.source ?? "cli",
+    history_mode: row.history_mode ?? metadata.historyMode ?? "legacy",
     model_provider: row.model_provider ?? metadata.modelProvider ?? "openai",
-    cwd: normalizeFsPath(applyPathMaps(row.cwd ?? metadata.cwd ?? os.homedir(), metadata.pathMaps ?? [])),
+    cwd: normalizeFsPath(metadata.localCwd ?? row.cwd ?? metadata.cwd ?? os.homedir()),
     title,
-    sandbox_policy: row.sandbox_policy ?? "{\"type\":\"danger-full-access\"}",
-    approval_mode: row.approval_mode ?? "never",
+    sandbox_policy: row.sandbox_policy ?? '{"type":"read-only"}',
+    approval_mode: row.approval_mode ?? "on-request",
     tokens_used: Number(row.tokens_used ?? 0),
     has_user_event: Number(metadata.hasUserEvent ?? row.has_user_event ?? 1),
     archived: Number(row.archived ?? 0),
     cli_version: row.cli_version ?? metadata.cliVersion ?? "",
-    first_user_message: row.first_user_message ?? "",
+    first_user_message: row.first_user_message ?? metadata.preview ?? "",
     preview: metadata.preview ?? row.preview ?? row.first_user_message ?? title,
     recency_at: Number(row.recency_at ?? updated),
     recency_at_ms: Number(row.recency_at_ms ?? updated * 1000),
@@ -479,25 +545,28 @@ function ensureThreadIndex(codexHome, metadata, rolloutPath, dryRun = false) {
         const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='threads'").get();
         if (table) {
           const columns = new Set(db.prepare("PRAGMA table_info(threads)").all().map((item) => item.name));
+          db.exec("BEGIN IMMEDIATE");
+          if (columns.has("project_id")) {
+            const projectId = projectForThread(db, metadata, values.cwd);
+            if (projectId) values.project_id = projectId;
+          }
           const picked = Object.entries({ ...row, ...values }).filter(([key, value]) => columns.has(key) && value !== undefined);
           const names = picked.map(([key]) => key);
           const placeholders = names.map(() => "?").join(",");
-          const updates = ["rollout_path", "updated_at", "updated_at_ms", "title", "preview", "recency_at", "recency_at_ms", "has_user_event"]
+          const updates = ["rollout_path", "cwd", "project_id", "updated_at", "updated_at_ms", "title", "preview", "recency_at", "recency_at_ms", "has_user_event"]
             .filter((key) => names.includes(key)).map((key) => `${key}=excluded.${key}`).join(",");
           db.prepare(`INSERT INTO threads (${names.join(",")}) VALUES (${placeholders}) ON CONFLICT(id) DO UPDATE SET ${updates}`)
             .run(...picked.map(([, value]) => value));
+          db.exec("COMMIT");
         }
       } finally { db.close(); }
     }
   }
-  const indexFile = path.join(codexHome, "session_index.jsonl");
-  const existing = fs.existsSync(indexFile)
-    ? fs.readFileSync(indexFile, "utf8").split(/\r?\n/).filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } })
-    : [];
-  const next = existing.filter((item) => item.id !== id);
-  next.push({ id, thread_name: values.title, updated_at: new Date(updated * 1000).toISOString() });
-  atomicWrite(indexFile, `${next.map((item) => JSON.stringify(item)).join("\n")}\n`, dryRun);
-  if (!dryRun) updateLocalThreadCatalog(codexHome, values);
+  if (dryRun) return;
+  const item = { entry: { id, thread_name: values.title, updated_at: new Date(updated * 1000).toISOString() } };
+  if (indexUpdates) indexUpdates.set(id, item);
+  else writeSessionIndex(codexHome, new Map([[id, item]]));
+  updateLocalThreadCatalog(codexHome, values);
 }
 
 function updateLocalThreadCatalog(codexHome, values) {
@@ -641,10 +710,13 @@ function syncthingConfigFile(config) {
   const explicit = config.syncthing?.configFile;
   const candidates = [
     explicit,
+    process.env.STHOMEDIR ? path.join(process.env.STHOMEDIR, "config.xml") : null,
     process.env.STCONFDIR ? path.join(process.env.STCONFDIR, "config.xml") : null,
     process.platform === "win32" ? path.join(process.env.LOCALAPPDATA ?? "", "Syncthing", "config.xml") : null,
     process.platform === "win32" ? path.join(process.env.APPDATA ?? "", "Syncthing", "config.xml") : null,
     process.platform === "darwin" ? path.join(os.homedir(), "Library", "Application Support", "Syncthing", "config.xml") : null,
+    path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "syncthing", "config.xml"),
+    process.env.XDG_CONFIG_HOME ? path.join(process.env.XDG_CONFIG_HOME, "syncthing", "config.xml") : null,
     path.join(os.homedir(), ".config", "syncthing", "config.xml"),
   ].filter(Boolean);
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
@@ -685,8 +757,8 @@ function resolveProjectFolder(inventory, selector) {
   return matches[0];
 }
 
-function projectThreads(config, projectPath) {
-  return listThreads(config.codexHome).filter((thread) => {
+function projectThreads(config, projectPath, threads = listThreads(config.codexHome)) {
+  return threads.filter((thread) => {
     if (Number(thread.archived ?? 0) !== 0 || !thread.cwd) return false;
     const localAbsolute = process.platform === "win32"
       ? path.win32.isAbsolute(stripWindowsExtendedPrefix(thread.cwd))
@@ -698,7 +770,8 @@ function projectThreads(config, projectPath) {
 
 function selectProjectThreads(config, projectPath, selected = true) {
   const changedAt = nowIso();
-  const threads = projectThreads(config, projectPath);
+  const { merged } = mergeSelections(config);
+  const threads = projectThreads(config, projectPath).filter(thread => !selected || merged[thread.id]?.selected !== false);
   for (const thread of threads) {
     config.conversations[thread.id] = {
       selected,
@@ -711,13 +784,16 @@ function selectProjectThreads(config, projectPath, selected = true) {
   return threads.map((thread) => ({ id: thread.id, title: thread.title ?? thread.thread_name ?? thread.id, cwd: thread.cwd }));
 }
 
-function codexProjectRoots(config) {
+function codexProjectRoots(config, threads = listThreads(config.codexHome)) {
   const stateFile = path.join(config.codexHome, ".codex-global-state.json");
   const state = fs.existsSync(stateFile) ? readJson(stateFile, {}) : {};
   const configuredRoots = [
     ...(Array.isArray(state["electron-saved-workspace-roots"]) ? state["electron-saved-workspace-roots"] : []),
     ...(Array.isArray(state["active-workspace-roots"]) ? state["active-workspace-roots"] : []),
   ];
+  const database = openDatabase(path.join(config.codexHome, "state_5.sqlite"), true);
+  try { configuredRoots.push(...storedProjectRoots(database).map(root => root.path)); }
+  finally { database?.close(); }
   const roots = [];
   const add = (candidate, origin) => {
     if (!candidate) return;
@@ -733,8 +809,8 @@ function codexProjectRoots(config) {
     roots.push({ path: resolved, label: path.basename(resolved), origin });
   };
   for (const root of configuredRoots) add(root, "codex-projects");
-  for (const thread of listThreads(config.codexHome)) add(thread.cwd, "thread-cwd");
-  return roots.map((root) => ({ ...root, tasks: projectThreads(config, root.path).map((thread) => ({ id: thread.id, title: thread.title ?? thread.thread_name ?? thread.id, cwd: thread.cwd })) }));
+  for (const thread of threads) add(thread.cwd, "thread-cwd");
+  return roots.map((root) => ({ ...root, tasks: projectThreads(config, root.path, threads).map((thread) => ({ id: thread.id, title: thread.title ?? thread.thread_name ?? thread.id, cwd: thread.cwd })) }));
 }
 
 function registerCodexProject(projectPath, dryRun = false) {
@@ -753,15 +829,21 @@ function projectCatalogDir(config) {
   return path.join(config.vault, ".codex-sync", "project-catalogs");
 }
 
-function publishProjectCatalog(config, dryRun = false) {
+function publishProjectCatalog(config, published, dryRun = false) {
   let syncthingDeviceId = null;
   try {
     if (config.syncthing) syncthingDeviceId = syncthingInventory(findSyncthing(config)).myID;
   } catch { /* A catalog remains useful when Syncthing is temporarily unavailable. */ }
-  const discovered = codexProjectRoots(config);
-  const configured = Object.values(config.projects ?? {}).map((project) => {
-    const candidate = discovered.find((item) => normalizedPath(item.path) === normalizedPath(project.path));
-    return { ...project, tasks: candidate?.tasks ?? projectThreads(config, project.path).map((thread) => ({ id: thread.id, title: thread.title ?? thread.thread_name ?? thread.id, cwd: thread.cwd })) };
+  // Discovery can see the entire local profile. Only use published tasks here.
+  const threads = [...published.values()].map(({ id, title, cwd }) => ({ id, title, cwd }));
+  const discovered = codexProjectRoots(config, threads).filter(project => project.tasks.length);
+  // Explicit file shares (including --no-tasks) must still be discoverable by project accept.
+  const configured = Object.values(config.projects ?? {}).map(project => {
+    const tasks = projectThreads(config, project.path, threads);
+    return {
+      id: project.id, label: project.label, path: project.path, ignorePatterns: project.ignorePatterns,
+      selectedTaskIds: tasks.map(task => task.id), tasks,
+    };
   });
   const configuredPaths = new Set(configured.map((item) => normalizedPath(item.path)));
   const projects = [...configured, ...discovered.filter((item) => !configuredPaths.has(normalizedPath(item.path))).map((item) => ({ ...item, configured: false }))];
@@ -777,16 +859,43 @@ function listProjectCatalogs(config) {
     .map((entry) => readJson(path.join(dir, entry.name)));
 }
 
-function addPathMap(config, from, to) {
+function addPathMap(config, from, to, scope = {}) {
   config.pathMaps ??= [];
-  const normalizedFrom = stripWindowsExtendedPrefix(String(from)).replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
-  config.pathMaps = config.pathMaps.filter((mapping) => stripWindowsExtendedPrefix(String(mapping.from)).replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase() !== normalizedFrom);
-  config.pathMaps.push({ from: String(from), to: path.resolve(to) });
+  config.pathMaps = config.pathMaps.filter(mapping => pathKey(mapping.from) !== pathKey(from)
+    || mapping.folder !== scope.folder || mapping.device !== scope.device);
+  config.pathMaps.push({ from: String(from), to: path.resolve(to), ...scope });
+  if (scope.folder) return;
+  for (const [key, binding] of Object.entries(config.projectBindings ?? {})) {
+    if (beneath(from, binding.from)) delete config.projectBindings[key];
+  }
+}
+
+function projectResolver(config) {
+  let folders = Object.values(config.projects ?? {});
+  if (config.syncthing || syncthingConfigFile(config)) {
+    try { folders = syncthingInventory(findSyncthing(config)).folders; }
+    catch { /* Already accepted project directories are still useful offline. */ }
+  }
+  let catalogs;
+  return new ProjectResolver(config, {
+    roots: codexProjectRoots(config),
+    folders: folders.map(f => ({ ...f, path: expandPath(f.path) })),
+    catalogs: () => catalogs ??= listProjectCatalogs(config),
+  });
 }
 
 async function projectCommand(options, action, rest) {
   const { config, file } = loadConfig(options);
   config.projects ??= {};
+  if (action === "pending") return config.pendingProjects ?? [];
+  if (action === "bind" || action === "defer") {
+    // Numbered choices and absolute paths from the pending list are literal
+    // filesystem names, including any percent signs or dollar expressions.
+    const to = options.to && path.isAbsolute(options.to) ? normalizeFsPath(options.to) : expandPath(options.to);
+    const decision = projectDecision(config, action, rest[0], to);
+    saveConfig(file, config, Boolean(options["dry-run"]));
+    return decision;
+  }
   if (action === "discover") {
     const projects = codexProjectRoots(config).map((project) => {
       const registered = Object.values(config.projects).find((item) => normalizedPath(item.path) === normalizedPath(project.path));
@@ -886,7 +995,9 @@ async function projectCommand(options, action, rest) {
       if (!options["dry-run"]) stCli(executable, ["config", "folders", id, "devices", "add", "--device-id", remoteId]);
       existingDevices.add(remoteId);
     }
-    for (const item of sources) addPathMap(config, item.project.path, localPath);
+    for (const item of sources) {
+      addPathMap(config, item.project.path, localPath, { folder: id, device: item.catalog.deviceId });
+    }
     config.projects[id] = { id, label: source.project.label ?? id, path: path.resolve(localPath), devices: [...existingDevices], sharePolicy: "selected", ignorePatterns: source.project.ignorePatterns ?? [], sourceDevices: sources.map((item) => item.catalog.deviceId), addedAt: config.projects[id]?.addedAt ?? nowIso(), updatedAt: nowIso() };
     const registration = options["no-register"] ? { registered: false, skipped: true } : registerCodexProject(localPath, Boolean(options["dry-run"]));
     saveConfig(file, config, Boolean(options["dry-run"]));
@@ -900,7 +1011,10 @@ async function projectCommand(options, action, rest) {
     const id = registered?.id ?? configured?.id;
     if (!id) throw new CodexSyncError(`Project is not registered: ${selector}`);
     if (registered && !options["dry-run"]) stCli(executable, ["config", "folders", id, "delete"]);
-    if (!options["dry-run"]) delete config.projects[id];
+    if (!options["dry-run"]) {
+      delete config.projects[id];
+      if (config.pathMaps) config.pathMaps = config.pathMaps.filter(mapping => mapping.folder !== id);
+    }
     saveConfig(file, config, Boolean(options["dry-run"]));
     return { action: "removed-registration", dryRun: Boolean(options["dry-run"]), folderId: id, path: registered?.path ?? configured?.path, localFilesPreserved: true };
   }
@@ -1002,6 +1116,7 @@ function initCommand(options) {
   const file = configPath(options);
   if (fs.existsSync(file) && !options.force) throw new CodexSyncError(`Config already exists: ${file} (use --force to replace)`);
   const codexHome = detectCodexHome(options);
+  const mode = conversationMode(options["conversation-mode"] ?? "all");
   let vault = expandPath(options.vault);
   if (!vault) throw new CodexSyncError("init requires --vault <path>");
   const transport = options.transport ?? "folder";
@@ -1016,8 +1131,9 @@ function initCommand(options) {
     vault,
     transport,
     codexHome,
+    conversationMode: mode,
     conversations: {},
-    skillSources: commonSkillRoots(codexHome),
+    skillSources: commonSkillRoots(codexHome, { includeMissingCodex: true }),
     projects: {},
     syncthing: null,
     pathMaps: [],
@@ -1027,85 +1143,329 @@ function initCommand(options) {
   Object.defineProperty(config, "_configFile", { value: file, enumerable: false, writable: true });
   ensureVault(config);
   saveConfig(file, config);
-  return { action: "init", config: file, vault, deviceId: config.deviceId, transport, skillSources: config.skillSources };
+  return { action: "init", config: file, vault, deviceId: config.deviceId, transport, conversationMode: mode, skillSources: config.skillSources };
 }
 
-function publishSelections(config, dryRun = false) {
+function publishSelections(config, published, sharedIds, dryRun = false) {
   const file = path.join(config.vault, ".codex-sync", "selections", `${config.deviceId}.json`);
-  const eventTimes = Object.values(config.conversations ?? {}).map((event) => event.updatedAt).filter(Boolean).sort();
-  writeJson(file, { version: FORMAT_VERSION, deviceId: config.deviceId, updatedAt: eventTimes.at(-1) ?? config.createdAt, conversations: config.conversations }, dryRun);
+  const conversations = {};
+  for (const [id, event] of Object.entries(config.conversations)) {
+    if (event.deviceId && event.deviceId !== config.deviceId) continue;
+    // A tombstone is only necessary for an ID that was already shared.
+    if (event.selected ? !published.has(id) : !sharedIds.has(id)) continue;
+    conversations[id] = { selected: event.selected, updatedAt: event.updatedAt };
+  }
+  const eventTimes = Object.values(conversations).map(event => event.updatedAt).filter(Boolean).sort();
+  writeJson(file, { version: FORMAT_VERSION, deviceId: config.deviceId, updatedAt: eventTimes.at(-1) ?? config.createdAt, conversations }, dryRun);
 }
 
 function mergeSelections(config) {
   const dir = path.join(config.vault, ".codex-sync", "selections");
   const merged = { ...config.conversations };
-  if (!fs.existsSync(dir)) return merged;
+  const sharedIds = new Set();
+  if (!fs.existsSync(dir)) return { merged, sharedIds };
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
     const data = readJson(path.join(dir, entry.name), { conversations: {} });
     for (const [id, event] of Object.entries(data.conversations ?? {})) {
+      sharedIds.add(id);
       const current = merged[id];
       if (!current || String(event.updatedAt) > String(current.updatedAt)
         || (event.updatedAt === current.updatedAt && String(data.deviceId) > String(current.deviceId ?? ""))) {
-        merged[id] = { ...event, deviceId: data.deviceId };
+        merged[id] = { selected: event.selected === true, updatedAt: event.updatedAt, deviceId: data.deviceId };
       }
     }
   }
-  return merged;
+  return { merged, sharedIds };
 }
 
-function conversationMetadata(config, id, rollout, snapshot) {
-  const row = threadRow(config.codexHome, id);
+function sessionRollouts(codexHome) {
+  const files = new Map();
+  for (const file of sessionFiles(codexHome)) {
+    const match = /^rollout-(?:.*-)?([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.jsonl$/i.exec(path.basename(file));
+    if (match) files.set(match[1], file);
+  }
+  return files;
+}
+
+function backgroundSource(source) {
+  if (typeof source === "object") return Boolean(source?.subagent);
+  return /^(?:subagent|system|internal)$|^\{\s*"subagent"\s*:/i.test(source ?? "");
+}
+
+function automaticChatAllowed(snapshot, selections) {
+  const meta = firstEventMetadata(snapshot);
+  const parent = meta.history_base?.thread_id ?? meta.forked_from_id;
+  return !backgroundSource(meta.source) && (!parent || selections[parent]?.selected !== false);
+}
+
+function sessionHeader(file) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const parts = [];
+    for (;;) {
+      const buffer = Buffer.allocUnsafe(16384);
+      const n = fs.readSync(fd, buffer);
+      if (!n) break;
+      const part = buffer.subarray(0, n);
+      parts.push(part);
+      if (part.includes(10)) break;
+    }
+    return Buffer.concat(parts);
+  } finally { fs.closeSync(fd); }
+}
+
+// Preview the same exclusions for list, status and doctor without loading the
+// whole history. Publication still checks the exact bytes it is about to use.
+function inspectConversationScope(config) {
+  const scope = conversationScope(config);
+  for (const [id, event] of Object.entries(scope.conversations)) {
+    if (!event.automatic) continue;
+    const file = scope.files.get(id) ?? path.join(config.vault, "conversations", id, "canonical.jsonl");
+    try {
+      if (!automaticChatAllowed(sessionHeader(file), scope.merged)) delete scope.conversations[id];
+    } catch { /* Leave missing or unreadable candidates visible for diagnosis. */ }
+  }
+  return scope;
+}
+
+// Automatic discovery is a local default, never a timestamped selection.
+// A manual exclusion always wins until an explicit selection supersedes it.
+function conversationScope(config) {
+  const { merged, sharedIds } = mergeSelections(config);
+  const conversations = { ...merged };
+  const all = config.conversationMode === "all";
+  const skipped = new Set();
+  const files = all ? sessionRollouts(config.codexHome) : new Map();
+  if (all) {
+    const indexed = new Map(listThreads(config.codexHome).map(thread => [thread.id, thread]));
+    for (const id of new Set([...indexed.keys(), ...files.keys()])) {
+      if (!id || Object.hasOwn(merged, id)) continue;
+      const thread = indexed.get(id);
+      if (Number(thread?.archived) || backgroundSource(thread?.source)) {
+        skipped.add(id);
+        continue;
+      }
+      if (thread?.rollout_path) {
+        const file = normalizeFsPath(thread.rollout_path);
+        if (fs.existsSync(file) && pathContains(path.join(config.codexHome, "sessions"), file)) files.set(id, file);
+      }
+      if (!files.has(id)) continue;
+      conversations[id] = { selected: true, automatic: true, title: thread?.title ?? thread?.thread_name ?? id };
+    }
+  }
+  // A receiving device can discover a published chat without a manual selection event.
+  const root = path.join(config.vault, "conversations");
+  if (fs.existsSync(root)) {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      const id = entry.name;
+      if (!entry.isDirectory() || !/^[a-z0-9][a-z0-9_-]*$/i.test(id) || !fs.existsSync(path.join(root, id, "metadata.json"))) continue;
+      sharedIds.add(id);
+      if (all && !skipped.has(id) && !Object.hasOwn(conversations, id)) {
+        conversations[id] = { selected: true, automatic: true, title: id };
+      }
+    }
+  }
+  return { conversations, merged, sharedIds, files };
+}
+
+function firstPrompt(snapshot) {
+  let fallback;
+  for (const line of snapshot.toString("utf8").split(/\r?\n/)) {
+    if (!line) continue;
+    const { type, payload: p } = JSON.parse(line);
+    if (type === "event_msg" && p?.type === "user_message" && typeof p.message === "string") return p.message;
+    if (type === "event_msg" && p?.type === "item_completed" && p.item?.type === "UserMessage") {
+      return p.item.content?.map(part => part.text).filter(Boolean).join(" ");
+    }
+    if (type === "response_item" && p?.type === "message" && p.role === "user" && !fallback) {
+      const text = p.content?.find(part => part.type === "input_text")?.text;
+      if (text && !text.startsWith("<")) fallback = text;
+    }
+  }
+  return fallback;
+}
+
+function matchingMetadata(root, id, digest) {
+  const dir = path.join(root, "metadata");
+  if (!fs.existsSync(dir)) return null;
+  let match = null;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const item = readJson(path.join(dir, entry.name));
+    if (item.id !== id || item.snapshotSha256 !== digest) continue;
+    if (!match || (item.titleRepairedAt ?? "") > (match.titleRepairedAt ?? "")) match = item;
+  }
+  return match;
+}
+
+// Rebuild the portable fields from the exact bytes being shared. A previous
+// revision's display fields are never picked by device clock or copied wholesale.
+function conversationMetadata(root, id, relativePath, snapshot, display, repair) {
   const first = firstEventMetadata(snapshot);
+  if (first.id !== id || typeof relativePath !== "string" || !relativePath.startsWith("sessions/")
+    || !relativePath.endsWith(".jsonl") || relativePath.includes("\\") || relativePath.split("/").includes("..")) {
+    throw new CodexSyncError("Mismatched conversation metadata.");
+  }
+  const snapshotSha256 = hashBuffer(snapshot);
+  const previous = matchingMetadata(root, id, snapshotSha256);
+  const confirmed = previous ?? display;
+  // An explicit title repair can supersede cached display text only for the
+  // exact history the user repaired. It never advances the conversation.
+  const repaired = repair?.snapshotSha256 === snapshotSha256 && repair.at > (previous?.titleRepairedAt ?? "");
+  const title = repaired ? repair.title : typeof confirmed?.title === "string" && confirmed.title;
+  const preview = typeof confirmed?.preview === "string" && confirmed.preview;
+  const prompt = title && preview ? null : firstPrompt(snapshot);
+  const last = JSON.parse(snapshot.subarray(snapshot.lastIndexOf(10, snapshot.length - 2) + 1));
+  return {
+    version: FORMAT_VERSION, id, relativePath, snapshotSha256,
+    title: title || prompt?.slice(0, 120) || id,
+    titleRepairedAt: repaired ? repair.at : previous?.titleRepairedAt,
+    preview: preview || prompt?.slice(0, 512) || "",
+    createdAt: first.timestamp,
+    updatedAt: last.timestamp ?? first.timestamp,
+    cwd: first.cwd,
+    source: typeof first.source === "string" ? first.source : undefined,
+    historyMode: first.history_mode,
+    cliVersion: first.cli_version,
+    modelProvider: first.model_provider,
+  };
+}
+
+// A paginated child references a record boundary in a specific version of its
+// parent. The same byte offset in a local path view may land inside a record.
+function parentPrefix(bytes, base) {
+  const { thread_id: id, end_byte_offset: end, end_ordinal_exclusive: count } = base;
+  if (!Number.isSafeInteger(end) || end <= 0 || end > bytes.length || bytes[end - 1] !== 10) {
+    throw new HistoryDeferred("The fork's parent boundary is unavailable.");
+  }
+  const prefix = bytes.subarray(0, end);
+  const audit = auditJsonlBuffer(prefix, id);
+  if (!audit.stable || audit.lines !== count || firstEventMetadata(prefix).history_base) {
+    throw new HistoryDeferred("The fork needs a verified, complete single-level parent range.");
+  }
+  return prefix;
+}
+
+function sharedParent(config, parent) {
+  const selection = config.conversations[parent];
+  if (!/^[a-z0-9_-]+$/i.test(parent) || selection?.selected === false
+    || (config.conversationMode === "selected" && !selection?.selected)) throw new HistoryDeferred("Fork parent is outside sync scope.");
+  const root = path.join(config.vault, "conversations", parent);
+  const file = path.join(root, "canonical.jsonl");
+  if (!fs.existsSync(file) || fs.existsSync(path.join(root, "conflict.json"))) {
+    throw new HistoryDeferred("Sync the matching parent first.");
+  }
+  return fs.readFileSync(file);
+}
+
+// A new fork made on a receiving device inherits local byte positions. Find
+// the same record in the original instead of assuming a fixed length delta.
+function publishedParentRange(config, base) {
+  const parent = base.thread_id;
+  const file = findRollout(config.codexHome, parent);
+  if (!file) throw new HistoryDeferred("The fork's parent is missing.");
+  const local = fs.readFileSync(file);
+  const prefix = parentPrefix(local, base);
+  const view = readView(config, parent, local);
+  const shared = sharedParent(config, parent);
+  if (!view) {
+    if (!isPrefix(prefix, shared)) throw new HistoryDeferred("Cannot verify the local parent against the shared history.");
+    return prefix;
+  }
+  let end = 0;
+  for (let n = 0; n < base.end_ordinal_exclusive; n++) {
+    end = shared.indexOf(10, end) + 1;
+    if (!end) throw new HistoryDeferred("The shared parent has not reached the fork boundary.");
+  }
+  const original = parentPrefix(shared, { ...base, end_byte_offset: end });
+  if (!translateHistory(original, view.from, view.to).equals(prefix)) throw new HistoryDeferred("The local parent range does not match.");
+  return original;
+}
+
+function localParentOffset(config, base, expected, requireIndex, newParent) {
+  const parent = base.thread_id;
+  if (!expected) throw new HistoryDeferred("Missing the shared parent range digest.");
+  const shared = parentPrefix(newParent?.canonical ?? sharedParent(config, parent), base);
+  if (hashBuffer(shared) !== expected) throw new HistoryDeferred("The fork's parent history has diverged.");
+  const rollout = findRollout(config.codexHome, parent);
+  if (!rollout) throw new HistoryDeferred("Import the matching parent first.");
+  const local = fs.readFileSync(rollout);
+  const view = readView(config, parent, local);
+  const rendered = view ? translateHistory(shared, view.from, view.to) : shared;
+  if (!isPrefix(rendered, local)) throw new HistoryDeferred("The local parent range does not match.");
+  if (newParent) {
+    if (newParent.metadata.id !== parent) {
+      throw new HistoryDeferred("The replacement would change a fork's inherited history.");
+    }
+    const { rule } = newParent;
+    return translateHistory(shared, rule.from, rule.to).length;
+  }
+  if (requireIndex && (view || firstEventMetadata(shared).history_mode === "paginated")) {
+    const db = openDatabase(path.join(config.codexHome, "thread_history_1.sqlite"), true);
+    try {
+      const state = db?.prepare("SELECT next_rollout_byte_offset, next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id=?").get(parent);
+      if (!state || state.next_rollout_byte_offset < rendered.length || state.next_rollout_ordinal < base.end_ordinal_exclusive) {
+        throw new HistoryDeferred(`Resume parent ${parent} in Codex, release it and retry to include inherited turns.`);
+      }
+    } finally { db?.close(); }
+  }
+  return rendered.length;
+}
+
+function localPublication(config, id, scope, postponeFork = false) {
+  const rollout = scope.conversations[id].automatic ? scope.files.get(id) : findRollout(config.codexHome, id);
+  if (!rollout) return null;
+  // Read before the snapshot so a new turn starting afterwards cannot race
+  // its title or preview into the last completed revision.
+  const row = threadRow(config.codexHome, id);
+  const stable = stableConversationSnapshot(rollout, id);
+  const localBytes = stable.snapshot;
+  const view = readView(config, id, localBytes);
+  if (view && !stable.snapshot) throw new HistoryDeferred("The verified local history is incomplete.");
+  if (!stable.snapshot) return stable;
+  if (scope.conversations[id].automatic && !automaticChatAllowed(stable.snapshot, scope.merged)) return { excluded: true };
+  const root = path.join(config.vault, "conversations", id);
+  const first = firstEventMetadata(stable.snapshot);
+  if (first.history_base && postponeFork) return { fork: true };
+  const core = readJson(path.join(root, "metadata.json"), null);
+  if (!view && core?.cwd && first.cwd !== core.cwd) {
+    throw new HistoryDeferred("Local path differs from the shared header without a verified mapping.");
+  }
+  stable.snapshot = restoreShared(root, stable.snapshot, view);
+  let parentSha256, nextView;
+  if (first.history_base) {
+    const base = first.history_base;
+    if (!scope.conversations[base.thread_id]?.selected) throw new HistoryDeferred("Fork parent is outside sync scope.");
+    if (view || core?.parentSha256) {
+      const original = firstEventMetadata(stable.snapshot).history_base;
+      // The verified local header may still point at the previous rendering
+      // after a parent move. Validate the original range before re-rendering.
+      localParentOffset(config, original, core?.parentSha256, false);
+      parentSha256 = core.parentSha256;
+    } else {
+      const parent = publishedParentRange(config, base);
+      parentSha256 = hashBuffer(parent);
+      if (parent.length !== base.end_byte_offset) {
+        if (core) throw new HistoryDeferred("Cannot change a previously published fork boundary.");
+        stable.snapshot = translateHistory(localBytes, first.cwd, first.cwd, parent.length);
+        nextView = makeView(id, { from: first.cwd, to: first.cwd }, stable.snapshot, localBytes);
+      }
+    }
+  }
   const relative = portableRelative(config.codexHome, rollout);
-  if (!relative.startsWith("sessions/")) throw new CodexSyncError(`Rollout is outside Codex sessions: ${rollout}`);
-  return {
-    version: FORMAT_VERSION,
-    id,
-    title: row?.title ?? config.conversations[id]?.title ?? id,
-    createdAt: row?.created_at ? new Date(Number(row.created_at) * 1000).toISOString() : first.timestamp,
-    updatedAt: row?.updated_at ? new Date(Number(row.updated_at) * 1000).toISOString() : nowIso(),
-    relativePath: relative,
-    cwd: normalizeFsPath(row?.cwd ?? first.cwd ?? os.homedir()),
-    cliVersion: row?.cli_version ?? first.cli_version,
-    modelProvider: row?.model_provider ?? first.model_provider,
-    row,
-    exportedBy: config.deviceId,
-  };
+  const repair = config.titleRepairs?.[id] ?? config.conversations[id]?.titleRepair;
+  const metadata = conversationMetadata(root, id, relative, stable.snapshot, stable.checkpoint ? null : row,
+    view && repair?.snapshotSha256 === stable.audit.sha256 ? { ...repair, snapshotSha256: hashBuffer(stable.snapshot) } : repair);
+  if (view && localBytes.length !== view.localBytes) nextView = makeView(id, view, stable.snapshot, localBytes);
+  return { ...stable, metadata, localCwd: first.cwd, parentSha256, nextView };
 }
 
-function portableConversationMetadata(metadata) {
-  return {
-    version: FORMAT_VERSION,
-    id: metadata.id,
-    title: metadata.title,
-    createdAt: metadata.createdAt,
-    relativePath: metadata.relativePath,
-    cwd: normalizeFsPath(metadata.cwd ?? os.homedir()),
-    cliVersion: metadata.cliVersion,
-    modelProvider: metadata.modelProvider,
-  };
-}
-
-function readConversationMetadata(root) {
-  const coreFile = path.join(root, "metadata.json");
-  if (!fs.existsSync(coreFile)) throw new CodexSyncError(`Conversation metadata missing: ${root}`);
-  const core = readJson(coreFile);
-  const deviceDir = path.join(root, "metadata");
-  if (!fs.existsSync(deviceDir)) return core;
-  const deviceMetadata = fs.readdirSync(deviceDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-    .map((entry) => readJson(path.join(deviceDir, entry.name)))
-    .sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")))[0];
-  return deviceMetadata ? {
-    ...core,
-    ...deviceMetadata,
-    id: core.id,
-    createdAt: core.createdAt,
-    relativePath: core.relativePath,
-    cwd: core.cwd,
-    row: deviceMetadata.row,
-  } : core;
+function readConversationMetadata(root, id, snapshot) {
+  const core = readJson(path.join(root, "metadata.json"));
+  if (core.id !== id) throw new CodexSyncError("Mismatched conversation ID.");
+  return { ...conversationMetadata(root, id, core.relativePath, snapshot),
+    workspace: core.workspace, parentSha256: core.parentSha256, gitInfo: firstEventMetadata(snapshot).git };
 }
 
 function vaultConversationHealth(config, id) {
@@ -1119,8 +1479,8 @@ function vaultConversationHealth(config, id) {
       try {
         const audit = auditJsonlFile(path.join(headsDir, entry.name));
         heads.push({ device, stable: audit.stable, semanticOk: audit.semanticOk, danglingCalls: audit.danglingCalls.length, openTurns: audit.openTurns.length, sha256: audit.sha256 });
-      } catch (error) {
-        heads.push({ device, stable: false, semanticOk: false, error: error.message });
+      } catch {
+        heads.push({ device, stable: false, semanticOk: false, error: "Invalid JSONL" });
       }
     }
   }
@@ -1130,8 +1490,8 @@ function vaultConversationHealth(config, id) {
     try {
       const audit = auditJsonlFile(canonicalFile);
       canonical = { stable: audit.stable, semanticOk: audit.semanticOk, danglingCalls: audit.danglingCalls.length, openTurns: audit.openTurns.length, sha256: audit.sha256 };
-    } catch (error) {
-      canonical = { stable: false, semanticOk: false, error: error.message };
+    } catch {
+      canonical = { stable: false, semanticOk: false, error: "Invalid JSONL" };
     }
   }
   const unsafeHeads = heads.filter((item) => !item.stable).map((item) => item.device);
@@ -1146,8 +1506,8 @@ function reconcileConversation(config, id, dryRun, summary) {
     .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
     .map((entry) => {
       const file = path.join(headsDir, entry.name);
-      const data = completeJsonlSnapshot(file);
-      return { device: entry.name.slice(0, -6), file, data, audit: auditJsonlBuffer(data) };
+      const data = fs.readFileSync(file);
+      return { device: entry.name.slice(0, -6), file, data, audit: auditJsonlBuffer(data, id) };
     });
   if (!heads.length) return null;
   const validHeads = heads.filter((item) => item.audit.stable);
@@ -1158,8 +1518,8 @@ function reconcileConversation(config, id, dryRun, summary) {
   if (!validHeads.length) {
     const canonicalFile = path.join(root, "canonical.jsonl");
     if (!fs.existsSync(canonicalFile)) return null;
-    const canonical = completeJsonlSnapshot(canonicalFile);
-    const audit = auditJsonlBuffer(canonical);
+    const canonical = fs.readFileSync(canonicalFile);
+    const audit = auditJsonlBuffer(canonical, id);
     if (!audit.stable) {
       summary.warnings.push(`Canonical ${id} is semantically incomplete and was quarantined from import.`);
       return null;
@@ -1184,8 +1544,8 @@ function reconcileConversation(config, id, dryRun, summary) {
     summary.conversationConflicts += 1;
     summary.warnings.push(`Conversation ${id} diverged; all device heads were preserved.`);
     if (!fs.existsSync(path.join(root, "canonical.jsonl"))) return null;
-    const canonical = completeJsonlSnapshot(path.join(root, "canonical.jsonl"));
-    return auditJsonlBuffer(canonical).stable ? canonical : null;
+    const canonical = fs.readFileSync(path.join(root, "canonical.jsonl"));
+    return auditJsonlBuffer(canonical, id).stable ? canonical : null;
   }
   const longest = [...validHeads].sort((a, b) => b.data.length - a.data.length || a.device.localeCompare(b.device))[0];
   atomicWrite(path.join(root, "canonical.jsonl"), longest.data, dryRun);
@@ -1193,74 +1553,233 @@ function reconcileConversation(config, id, dryRun, summary) {
   return longest.data;
 }
 
-function exportConversation(config, id, dryRun, summary) {
-  const rollout = findRollout(config.codexHome, id);
-  if (!rollout) return false;
-  const stable = stableConversationSnapshot(rollout);
-  const snapshot = stable.snapshot;
-  const audit = stable.audit;
+function exportConversation(config, id, local, dryRun, summary, resolver) {
+  if (!local) return;
+  const { snapshot, audit, metadata, checkpoint } = local;
   if (!snapshot) {
     summary.conversationsSkipped += 1;
-    summary.warnings.push(`Skipped active or incomplete local conversation ${id}: danglingCalls=${audit.danglingCalls.length}, openTurns=${audit.openTurns.length}.`);
-    return false;
+    summary.warnings.push(`No completed snapshot for ${id}: danglingCalls=${audit.danglingCalls.length}, openTurns=${audit.openTurns.length}.`);
+    return;
   }
   const root = path.join(config.vault, "conversations", id);
-  const metadata = conversationMetadata(config, id, rollout, snapshot);
-  if (config.conversations?.[id]) config.conversations[id].title = metadata.title;
   mkdir(path.join(root, "heads"), dryRun);
   atomicWrite(path.join(root, "heads", `${config.deviceId}.jsonl`), snapshot, dryRun);
   const coreFile = path.join(root, "metadata.json");
-  if (!fs.existsSync(coreFile)) writeJson(coreFile, portableConversationMetadata(metadata), dryRun);
+  const core = readJson(coreFile, null);
+  if (!core || (local.parentSha256 && !core.parentSha256) || (!core.workspace && local.localCwd === core.cwd && directory(core.cwd))) {
+    const { version, title, createdAt, relativePath, cwd, cliVersion, modelProvider } = metadata;
+    const workspace = core?.workspace ?? resolver.describe(cwd, firstEventMetadata(snapshot).git);
+    writeJson(coreFile, { version, id, title, createdAt, relativePath, cwd, cliVersion, modelProvider, workspace,
+      parentSha256: local.parentSha256 }, dryRun);
+  }
+  if (local.nextView) writeJson(viewFile(config, id), local.nextView, dryRun);
   writeJson(path.join(root, "metadata", `${config.deviceId}.json`), metadata, dryRun);
   summary.conversationsPushed += 1;
-  if (stable.checkpoint) summary.conversationCheckpoints += 1;
-  return true;
+  if (checkpoint) summary.conversationCheckpoints += 1;
 }
 
-function importConversation(config, id, canonical, dryRun, summary) {
-  if (!canonical) return false;
-  const canonicalAudit = auditJsonlBuffer(canonical);
-  if (!canonicalAudit.stable) {
-    summary.conversationsSkipped += 1;
-    summary.warnings.push(`Refused semantically incomplete canonical conversation ${id}.`);
-    return false;
-  }
+// Resolve and render before touching the destination or moving conflict heads.
+function incomingConversation(config, id, canonical, resolver, newParent) {
   const root = path.join(config.vault, "conversations", id);
-  const metadata = readConversationMetadata(root);
-  metadata.pathMaps = config.pathMaps;
-  const relative = metadata.relativePath;
-  if (!String(relative).startsWith("sessions/")) throw new CodexSyncError(`Unsafe conversation relative path: ${relative}`);
-  const destination = safeJoin(config.codexHome, relative);
-  const local = fs.existsSync(destination) ? completeJsonlSnapshot(destination) : null;
-  if (local && !isPrefix(local, canonical) && !isPrefix(canonical, local)) {
-    summary.conversationConflicts += 1;
-    summary.warnings.push(`Local conversation ${id} diverges from canonical; local file was not overwritten.`);
-    return false;
-  }
-  if (!local || isPrefix(local, canonical)) {
-    atomicWrite(destination, canonical, dryRun);
-    ensureThreadIndex(config.codexHome, metadata, destination, dryRun);
-    summary.conversationsPulled += 1;
-  } else if (isPrefix(canonical, local)) {
-    ensureThreadIndex(config.codexHome, metadata, destination, dryRun);
-  }
-  return true;
+  const metadata = readConversationMetadata(root, id, canonical);
+  if (!metadata.cwd) throw new HistoryDeferred("The chat has no working directory.");
+  const destination = safeJoin(config.codexHome, metadata.relativePath);
+  const local = fs.existsSync(destination) ? fs.readFileSync(destination) : null;
+  const prior = readView(config, id, local);
+  const rule = resolver.resolve(metadata, local && !metadata.workspace && !prior && directory(metadata.cwd));
+  if (!rule) return null;
+  const first = firstEventMetadata(canonical);
+  const offset = first.history_base
+    ? localParentOffset(config, first.history_base, metadata.parentSha256, !local, newParent) : null;
+  const rendered = translateHistory(canonical, rule.from, rule.to, offset);
+  checkWorkspace(rule, rendered);
+  metadata.localCwd = rule.cwd;
+  const workspace = metadata.workspace;
+  metadata.localProjectRoot = workspace?.repo && beneath(rule.from, workspace.root) && beneath(workspace.root, metadata.cwd)
+    ? mappedPath(workspace.root, rule.from, rule.to) : rule.to;
+  metadata.createProject = rule.from !== rule.to;
+  return { metadata, destination, local, rendered, prior, rule, root, canonical };
 }
 
-function syncConversations(config, direction, dryRun, summary) {
-  publishSelections(config, dryRun);
-  config.conversations = mergeSelections(config);
-  const ids = Object.entries(config.conversations).filter(([, event]) => event.selected).map(([id]) => id);
-  for (const id of ids) {
-    try {
-      if (direction !== "pull") exportConversation(config, id, dryRun, summary);
-      const canonical = reconcileConversation(config, id, dryRun, summary);
-      if (direction !== "push") importConversation(config, id, canonical, dryRun, summary);
-    } catch (error) {
-      summary.conversationErrors += 1;
-      summary.warnings.push(`Conversation ${id} failed safely without blocking other collections: ${error.message}`);
+function localForks(codexHome) {
+  const forks = new Map();
+  for (const file of sessionFiles(codexHome)) {
+    const header = sessionHeader(file);
+    let first;
+    try { first = firstEventMetadata(header); }
+    catch { continue; } // A partial first record does not define a fork yet.
+    const parent = first.history_base?.thread_id;
+    if (!parent) continue;
+    if (!forks.has(parent)) forks.set(parent, []);
+    forks.get(parent).push({ id: first.id, file });
+  }
+  return forks;
+}
+
+// Appending to a parent cannot change inherited byte positions. Replacing
+// its prefix can. Prepare every affected local child before moving the parent.
+function dependentUpdates(config, incoming, resolver) {
+  if (!incoming.local || isPrefix(incoming.local, incoming.rendered)) return [];
+  const forks = resolver.localForks ??= localForks(config.codexHome);
+  const children = forks.get(incoming.metadata.id);
+  if (!children) return [];
+  const scope = conversationScope(config);
+  const updates = [];
+  for (const { id, file } of children) {
+    if (!scope.conversations[id]?.selected || forks.has(id)) {
+      throw new HistoryDeferred("A dependent fork is excluded or has further descendants.");
+    }
+    const local = fs.readFileSync(file);
+    const root = path.join(config.vault, "conversations", id);
+    const canonical = path.join(root, "canonical.jsonl");
+    if (!auditJsonlBuffer(local, id).stable || !fs.existsSync(canonical) || fs.existsSync(path.join(root, "conflict.json"))) {
+      throw new HistoryDeferred("A dependent fork is not ready to move.");
+    }
+    const original = restoreShared(root, local, readView(config, id, local));
+    if (!isPrefix(original, fs.readFileSync(canonical))) throw new HistoryDeferred("Sync the dependent fork before moving the parent.");
+    const next = incomingConversation(config, id, original, resolver, incoming);
+    if (!next || next.destination !== file || !next.local?.equals(local)) {
+      throw new HistoryDeferred("A dependent fork needs a verified local directory and history.");
+    }
+    if (!next.rendered.equals(local)) updates.push(next);
+  }
+  return updates;
+}
+
+function writeIncoming(config, incoming, dryRun, indexUpdates) {
+  const { destination, rendered, canonical, metadata, rule, local, prior } = incoming;
+  const id = metadata.id;
+  if (!dryRun) {
+    const latest = fs.existsSync(destination) ? fs.readFileSync(destination) : null;
+    if (local ? !local.equals(latest ?? Buffer.alloc(0)) : latest) {
+      throw new HistoryDeferred("Local history changed during import.");
+    }
+    const file = viewFile(config, id);
+    const view = rendered.equals(canonical) ? null : makeView(id, rule, canonical, rendered);
+    const changing = local && !local.equals(rendered);
+    if ((view || prior) && changing) {
+      const staged = view ?? makeView(id, rule, canonical, rendered);
+      writeJson(file, { ...staged, previousHash: hashBuffer(local), previous: prior });
+    } else if (view) writeJson(file, view);
+    atomicWrite(destination, rendered);
+    if (view && changing) writeJson(file, view);
+    if (!view && fs.existsSync(file)) fs.unlinkSync(file);
+  }
+  ensureThreadIndex(config.codexHome, metadata, destination, dryRun, indexUpdates);
+}
+
+function importConversation(config, id, canonical, dryRun, summary, indexUpdates, resolver) {
+  if (!canonical) return false;
+  if (!auditJsonlBuffer(canonical, id).stable) throw new HistoryDeferred("Incomplete canonical history.");
+  const incoming = incomingConversation(config, id, canonical, resolver);
+  if (!incoming) return null;
+  const { metadata, destination, local, rendered, root, prior } = incoming;
+  if (local && !local.equals(rendered)) {
+    // Keep a local writer ahead of us intact, including an unfinished tail.
+    if (isPrefix(rendered, local)) return false;
+    if (!auditJsonlBuffer(local, id).stable) throw new HistoryDeferred("Local history is not complete.");
+    if (!isPrefix(local, rendered)) {
+      // Changing an existing map can change byte lengths without creating a branch.
+      const original = restoreShared(root, local, prior);
+      if (!isPrefix(original, canonical)) {
+        summary.conversationConflicts += 1;
+        summary.warnings.push(`Local conversation ${id} diverges from canonical. The local file was not overwritten.`);
+        return false;
+      }
     }
   }
+  if (local?.equals(rendered)) {
+    const row = threadRow(config.codexHome, id);
+    if (row?.rollout_path && normalizeFsPath(row.rollout_path) === destination
+      && (!metadata.titleRepairedAt || metadata.title === row.title)
+      && (!metadata.createProject || (prior && beneath(metadata.localProjectRoot, row.cwd)))) {
+      if (!dryRun) indexUpdates.set(id, {
+        preserve: true,
+        entry: { id, thread_name: row.title || metadata.title, updated_at: metadata.updatedAt },
+      });
+      return metadata;
+    }
+  }
+  const children = dependentUpdates(config, incoming, resolver);
+  writeIncoming(config, incoming, dryRun, indexUpdates);
+  for (const child of children) {
+    writeIncoming(config, child, dryRun, indexUpdates);
+    summary.conversationsPulled += 1;
+  }
+  if (!local?.equals(rendered)) summary.conversationsPulled += 1;
+  return metadata;
+}
+
+function publishedThread(config, metadata, cwd = metadata.localCwd ?? metadata.cwd) {
+  return {
+    id: metadata.id, title: metadata.title, cwd,
+    rollout: safeJoin(config.codexHome, metadata.relativePath),
+  };
+}
+
+const pendingWarning = "Run codexsync project pending to review unresolved workspaces.";
+
+function syncConversations(config, direction, dryRun, summary, options) {
+  const scope = conversationScope(config);
+  const { conversations, merged, sharedIds } = scope;
+  config.conversations = merged;
+  const published = new Map();
+  const indexUpdates = new Map();
+  const resolver = projectResolver(config);
+  const pending = new Map();
+  const failure = (id, error) => {
+    if (error instanceof HistoryDeferred) summary.conversationsSkipped += 1;
+    else summary.conversationErrors += 1;
+    summary.warnings.push(`Conversation ${id} deferred. ${error.message}`);
+  };
+  const receive = (id, canonical) => {
+    const imported = importConversation(config, id, canonical, dryRun, summary, indexUpdates, resolver);
+    if (imported === null) pending.set(id, hashBuffer(canonical));
+    if (imported) {
+      published.set(id, publishedThread(config, imported));
+      conversations[id].title = imported.title;
+    }
+  };
+  const forks = [];
+  const syncOne = (id, event, postponeFork) => {
+    try {
+      const local = localPublication(config, id, scope, postponeFork);
+      if (local?.fork) { forks.push([id, event]); return; }
+      if (local?.excluded) return;
+      if (direction !== "pull") exportConversation(config, id, local, dryRun, summary, resolver);
+      if (local?.metadata) {
+        published.set(id, publishedThread(config, local.metadata, local.localCwd));
+        event.title = local.metadata.title;
+      }
+      const canonical = reconcileConversation(config, id, dryRun, summary);
+      if (canonical && event.automatic && !automaticChatAllowed(canonical, merged)) return;
+      if (canonical && direction !== "push") receive(id, canonical);
+    } catch (error) { failure(id, error); }
+  };
+  for (const [id, event] of Object.entries(conversations)) {
+    if (!event.selected || (event.automatic && direction === "pull" && !sharedIds.has(id))) continue;
+    syncOne(id, event, true);
+  }
+  for (const [id, event] of forks) syncOne(id, event, false);
+  if (direction !== "push") {
+    if (!dryRun && !options["no-agent"] && process.env.CODEX_SYNC_NO_AGENT !== "1" && resolver.search()) {
+      for (const [id, hash] of [...pending]) {
+        try {
+          const bytes = fs.readFileSync(path.join(config.vault, "conversations", id, "canonical.jsonl"));
+          if (hashBuffer(bytes) !== hash) throw new HistoryDeferred("Snapshot changed during project discovery.");
+          receive(id, bytes);
+        } catch (error) { failure(id, error); }
+      }
+    }
+    const unresolved = resolver.finish();
+    summary.projectsPending = unresolved.length;
+    summary.conversationsSkipped += unresolved.reduce((n, item) => n + item.chats.length, 0);
+    summary.pendingProjects = unresolved.filter(item => !item.deferred);
+    if (summary.pendingProjects.length) summary.warnings.push(pendingWarning);
+  }
+  writeSessionIndex(config.codexHome, indexUpdates);
+  publishSelections(config, published, sharedIds, dryRun);
+  return published;
 }
 
 function skillStateFile(config, collection) {
@@ -1280,7 +1799,7 @@ function syncSkillSource(config, source, direction, dryRun, summary) {
   const stateFile = skillStateFile(config, collection);
   const state = readJson(stateFile, { version: FORMAT_VERSION, files: {} });
   const local = walkFiles(localRoot, source.excludes ?? []);
-  const remote = walkFiles(remoteRoot, []);
+  const remote = walkFiles(remoteRoot, source.excludes ?? []);
   assertPortableCaseUnique(local, `local skill collection ${collection}`);
   assertPortableCaseUnique(remote, `vault skill collection ${collection}`);
   const paths = new Set([...local.keys(), ...remote.keys(), ...Object.keys(state.files ?? {})]);
@@ -1383,15 +1902,51 @@ function reconcileProjectShares(config, dryRun, summary) {
   }
 }
 
-function buildDeviceReport(config, lastRunOverride = undefined) {
-  const selectedConversations = Object.entries(config.conversations ?? {}).filter(([, event]) => event.selected).map(([id, event]) => {
-    const rollout = findRollout(config.codexHome, id);
+function reportPublications(config) {
+  const published = new Map();
+  const scope = conversationScope(config);
+  const { conversations, sharedIds } = scope;
+  for (const [id, event] of Object.entries(conversations)) {
+    if (!event.selected || (event.automatic && !sharedIds.has(id))) continue;
+    try {
+      const local = localPublication(config, id, scope);
+      if (local?.metadata) published.set(id, publishedThread(config, local.metadata, local.localCwd));
+    } catch { /* A failed audit must not publish a title or a diagnostic. */ }
+  }
+  return published;
+}
+
+function portableRun(run) {
+  if (!run) return null;
+  const result = { ok: run.ok === true };
+  for (const key of ["startedAt", "finishedAt"]) {
+    if (typeof run[key] === "string" && Number.isFinite(Date.parse(run[key]))) result[key] = new Date(run[key]).toISOString();
+  }
+  const directions = ["sync", "push", "pull"];
+  if (directions.includes(run.direction)) result.direction = run.direction;
+  // Only transport known counters. Diagnostics can contain thread IDs, paths or prompts.
+  if (run.summary) {
+    const summary = { dryRun: run.summary.dryRun === true };
+    if (directions.includes(run.summary.direction)) summary.direction = run.summary.direction;
+    for (const [key, value] of Object.entries(newSummary("", false))) {
+      if (typeof value === "number" && Number.isSafeInteger(run.summary[key])) summary[key] = run.summary[key];
+    }
+    result.summary = summary;
+  }
+  return result;
+}
+
+function buildDeviceReport(config, lastRunOverride, published = reportPublications(config)) {
+  const runtime = crypto.createHash("sha256");
+  for (const name of ["codexsync.mjs", "project-paths.mjs", "history-paths.mjs"]) {
+    runtime.update(fs.readFileSync(new URL(name, import.meta.url)));
+  }
+  const selectedConversations = [...published.values()].map(({ id, title, rollout }) => {
     let audit = null;
-    try { if (rollout) audit = auditJsonlFile(rollout); } catch (error) { audit = { semanticOk: false, error: error.message }; }
+    try { if (rollout) audit = auditJsonlFile(rollout); } catch { /* Keep errors local. */ }
     return {
-      id,
-      title: event.title,
-      rolloutExists: Boolean(rollout),
+      id, title,
+      rolloutExists: fs.existsSync(rollout),
       indexedInStateDb: Boolean(threadRow(config.codexHome, id)),
       semanticOk: Boolean(audit?.semanticOk),
       stable: Boolean(audit?.stable),
@@ -1402,32 +1957,31 @@ function buildDeviceReport(config, lastRunOverride = undefined) {
   });
   const skillSources = config.skillSources.map((source) => {
     const files = walkFiles(source.path, source.excludes ?? []);
+    const excluded = new Set([...DEFAULT_EXCLUDES, ...(source.excludes ?? [])]);
     const skillDirectories = fs.existsSync(source.path)
-      ? fs.readdirSync(source.path, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !(source.excludes ?? []).includes(entry.name)).length
+      ? fs.readdirSync(source.path, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !excluded.has(entry.name)).length
       : 0;
-    return { name: source.name, path: source.path, exists: fs.existsSync(source.path), skillDirectories, files: files.size };
+    return { name: source.name, exists: fs.existsSync(source.path), skillDirectories, files: files.size };
   });
   return {
     version: FORMAT_VERSION,
     protocolRevision: PROTOCOL_REVISION,
-    scriptSha256: hashFile(SCRIPT_PATH),
+    scriptSha256: runtime.digest("hex"),
     deviceId: config.deviceId,
     platform: process.platform,
     arch: process.arch,
     nodeVersion: process.versions.node,
-    codexHome: config.codexHome,
-    vault: config.vault,
     selectedConversations,
     skillSources,
-    projects: Object.values(config.projects ?? {}).map((project) => ({ id: project.id, label: project.label, path: project.path, selectedTaskIds: project.selectedTaskIds ?? [] })),
-    daemon: daemonStatus(config, config._configFile),
+    projects: Object.values(config.projects ?? {}).map((project) => ({ id: project.id, label: project.label, path: project.path, selectedTaskIds: (project.selectedTaskIds ?? []).filter(id => published.has(id)) })),
+    daemon: { installed: daemonStatus(config, config._configFile).installed },
     maintenance: { enabled: fs.existsSync(maintenanceFile(config)) },
-    lastRun: lastRunOverride === undefined ? readJson(lastRunFile(config), null) : lastRunOverride,
+    lastRun: portableRun(lastRunOverride === undefined ? readJson(lastRunFile(config), null) : lastRunOverride),
   };
 }
 
-function publishDeviceReport(config, dryRun = false, lastRunOverride = undefined) {
-  const report = buildDeviceReport(config, lastRunOverride);
+function publishDeviceReport(config, dryRun = false, lastRunOverride, published) {
+  const report = buildDeviceReport(config, lastRunOverride, published);
   writeJson(path.join(config.vault, ".codex-sync", "device-reports", `${config.deviceId}.json`), report, dryRun);
   return report;
 }
@@ -1480,13 +2034,13 @@ function syncCommand(options, direction = "sync") {
     }
     gitPre(config, dryRun);
     withVaultLock(config, dryRun, () => {
-      syncConversations(config, direction, dryRun, summary);
+      const published = syncConversations(config, direction, dryRun, summary, options);
       syncSkills(config, direction, dryRun, summary);
-      publishProjectCatalog(config, dryRun);
+      publishProjectCatalog(config, published, dryRun);
       reconcileProjectShares(config, dryRun, summary);
       const successfulRun = { ok: true, startedAt, finishedAt: nowIso(), summary };
       recordLastRun(config, successfulRun, dryRun);
-      publishDeviceReport(config, dryRun, successfulRun);
+      publishDeviceReport(config, dryRun, successfulRun, published);
       reportPublished = !dryRun;
       saveConfig(file, config, dryRun);
     });
@@ -1505,16 +2059,14 @@ function syncCommand(options, direction = "sync") {
 
 function selectConversation(options, selector, selected) {
   const { config, file } = loadConfig(options);
-  let row;
-  if (selected) row = resolveThread(config, selector);
-  else {
-    const exact = Object.keys(config.conversations).find((id) => id === selector);
-    if (exact) row = { id: exact, title: config.conversations[exact]?.title };
-    else row = resolveThread(config, selector);
-  }
+  const { conversations, sharedIds } = conversationScope(config);
+  const row = Object.hasOwn(conversations, selector) || sharedIds.has(selector)
+    ? { id: selector, title: conversations[selector]?.title }
+    : resolveThread(config, selector);
+  const lastSeen = Date.parse(conversations[row.id]?.updatedAt);
   config.conversations[row.id] = {
     selected,
-    updatedAt: nowIso(),
+    updatedAt: new Date(Math.max(Date.now(), Number.isFinite(lastSeen) ? lastSeen + 1 : 0)).toISOString(),
     title: row.title ?? row.thread_name ?? row.id,
     deviceId: config.deviceId,
   };
@@ -1547,7 +2099,7 @@ function conversationAudit(config, selector) {
   const state = threadRow(config.codexHome, row.id);
   const index = sessionIndexEntry(config.codexHome, row.id);
   const catalog = localCatalogEntry(config.codexHome, row.id);
-  const expectedTitle = config.conversations?.[row.id]?.title ?? catalog?.display_title ?? state?.title ?? row.id;
+  const expectedTitle = config.conversations?.[row.id]?.title ?? catalog?.display_title ?? state?.title ?? index?.thread_name ?? row.id;
   const titleMatches = [state?.title, index?.thread_name, catalog?.display_title].filter((value) => value !== undefined && value !== null)
     .every((value) => String(value) === String(expectedTitle));
   return {
@@ -1558,7 +2110,7 @@ function conversationAudit(config, selector) {
       state: state ? { title: state.title, rolloutPath: state.rollout_path, updatedAt: state.updated_at, hasUserEvent: state.has_user_event } : null,
       sessionIndex: index,
       localCatalog: catalog ? { title: catalog.display_title, updatedAt: catalog.source_updated_at, hostId: catalog.host_id } : null,
-      consistent: Boolean(state && index && titleMatches),
+      consistent: Boolean((state || !fs.existsSync(path.join(config.codexHome, "state_5.sqlite"))) && index && titleMatches),
     },
   };
 }
@@ -1573,8 +2125,9 @@ function repairConversationCommand(options, selector) {
   const before = conversationAudit(config, selector);
   const rollout = before.rollout.file;
   const recovery = path.join(path.dirname(file), "recovery", `${conflictStamp()}-${before.id}`);
+  if (before.rollout.partialTail) throw new CodexSyncError("Wait for the partially written record before repairing this conversation.");
   mkdir(recovery);
-  atomicWrite(path.join(recovery, "rollout-before-semantic-repair.jsonl"), completeJsonlSnapshot(rollout));
+  atomicWrite(path.join(recovery, "rollout-before-semantic-repair.jsonl"), fs.readFileSync(rollout));
   const additions = [];
   for (const item of before.rollout.persistentDanglingCalls) {
     if (item.kind === "custom_tool_call") {
@@ -1652,15 +2205,15 @@ function repairConversationCommand(options, selector) {
     preview: state.preview || title,
   };
   ensureThreadIndex(config.codexHome, metadata, rollout, false);
-  const vaultConversationRoot = path.join(config.vault, "conversations", before.id);
-  if (fs.existsSync(vaultConversationRoot)) {
-    metadata.relativePath = portableRelative(config.codexHome, rollout);
-    writeJson(path.join(vaultConversationRoot, "metadata.json"), portableConversationMetadata(metadata));
-    writeJson(path.join(vaultConversationRoot, "metadata", `${config.deviceId}.json`), { ...metadata, exportedBy: config.deviceId });
-  }
-  if (config.conversations?.[before.id]) config.conversations[before.id].title = title;
-  saveConfig(file, config);
+  // Repair is local. The next eligible export publishes metadata with its snapshot.
+  const selection = config.conversations?.[before.id];
+  if (selection) selection.title = title;
   const after = conversationAudit(config, before.id);
+  if (options.title && after.rollout.stable) {
+    config.titleRepairs ??= {};
+    config.titleRepairs[before.id] = { title, at: nowIso(), snapshotSha256: after.rollout.sha256 };
+  }
+  saveConfig(file, config);
   return {
     action: additions.length ? "repaired" : "indexes-refreshed",
     id: before.id,
@@ -1668,7 +2221,8 @@ function repairConversationCommand(options, selector) {
     repairedCalls: before.rollout.persistentDanglingCalls.map((item) => item.callId),
     closedStaleTurns: [...turnsNeedingProjectionRepair],
     title,
-    semanticOkAfter: after.rollout.persistentDanglingCalls.filter((item) => !before.rollout.tailDanglingCalls.some((tail) => tail.callId === item.callId)).length === 0
+    semanticOkAfter: !after.rollout.invalidToolPair
+      && after.rollout.persistentDanglingCalls.filter((item) => !before.rollout.tailDanglingCalls.some((tail) => tail.callId === item.callId)).length === 0
       && after.rollout.staleOpenTurns.length === 0
       && after.rollout.projectionUnsafeAbortEvents.length === 0,
     indexesConsistent: after.indexes.consistent,
@@ -1682,7 +2236,14 @@ function resolveConversationConflict(options, id) {
   const root = path.join(config.vault, "conversations", id);
   const chosen = path.join(root, "heads", `${slug(from)}.jsonl`);
   if (!fs.existsSync(chosen)) throw new CodexSyncError(`Head not found: ${chosen}`);
-  const data = completeJsonlSnapshot(chosen);
+  const data = fs.readFileSync(chosen);
+  if (!conversationScope(config).conversations[id]?.selected || !auditJsonlBuffer(data, id).stable) {
+    throw new CodexSyncError("Resolving requires a selected conversation and a completed head.");
+  }
+  const resolver = projectResolver(config);
+  const incoming = incomingConversation(config, id, data, resolver);
+  if (!incoming) throw new CodexSyncError("Resolve this project's local directory before choosing a head.");
+  const children = dependentUpdates(config, incoming, resolver);
   const archive = path.join(root, "archived-heads", conflictStamp());
   mkdir(archive);
   for (const entry of fs.readdirSync(path.join(root, "heads"), { withFileTypes: true })) {
@@ -1693,65 +2254,61 @@ function resolveConversationConflict(options, id) {
   }
   atomicWrite(path.join(root, "canonical.jsonl"), data);
   try { fs.unlinkSync(path.join(root, "conflict.json")); } catch (error) { if (error.code !== "ENOENT") throw error; }
-  const metadata = readJson(path.join(root, "metadata.json"));
-  metadata.pathMaps = config.pathMaps;
-  const destination = safeJoin(config.codexHome, metadata.relativePath);
   let localBackup = null;
-  if (fs.existsSync(destination)) {
-    const local = completeJsonlSnapshot(destination);
-    if (!local.equals(data)) {
-      localBackup = path.join(path.dirname(config._configFile), "conflicts", "conversations", `${id}-${conflictStamp()}.jsonl`);
-      atomicWrite(localBackup, local);
-    }
+  if (incoming.local && !incoming.local.equals(incoming.rendered)) {
+    localBackup = path.join(path.dirname(config._configFile), "conflicts", "conversations", `${id}-${conflictStamp()}.jsonl`);
+    atomicWrite(localBackup, incoming.local);
   }
-  atomicWrite(destination, data);
-  ensureThreadIndex(config.codexHome, metadata, destination, false);
+  writeIncoming(config, incoming, false);
+  for (const child of children) writeIncoming(config, child, false);
+  saveConfig(config._configFile, config);
   return { action: "resolved", id, fromDevice: slug(from), archivedHeads: fs.readdirSync(archive).length, localBackup };
 }
 
 function listConversationSelections(options) {
   const { config } = loadConfig(options);
-  return Object.entries(config.conversations).map(([id, event]) => ({ id, ...event }));
+  return Object.entries(inspectConversationScope(config).conversations).map(([id, event]) => ({ id, ...event }));
+}
+
+function conversationModeCommand(options, mode) {
+  const { config, file } = loadConfig(options);
+  if (mode !== undefined) config.conversationMode = conversationMode(mode);
+  const { conversations } = inspectConversationScope(config);
+  if (mode !== undefined) saveConfig(file, config, Boolean(options["dry-run"]));
+  return {
+    conversationMode: config.conversationMode,
+    dryRun: Boolean(options["dry-run"]),
+    included: Object.values(conversations).filter(event => event.selected).length,
+    excluded: Object.values(conversations).filter(event => !event.selected).length,
+  };
 }
 
 function skillsCommand(options, action, rest) {
   const { config, file } = loadConfig(options);
   if (action === "list") return config.skillSources;
   if (action === "discover") {
-    const found = commonSkillRoots(config.codexHome);
-    const added = [];
-    for (const candidate of found) {
-      if (config.skillSources.some((source) => path.resolve(source.path) === path.resolve(candidate.path))) continue;
-      let name = candidate.name;
-      let suffix = 2;
-      while (config.skillSources.some((source) => source.name === name)) name = `${candidate.name}-${suffix++}`;
-      config.skillSources.push({ ...candidate, name });
-      added.push({ ...candidate, name });
-    }
-    saveConfig(file, config);
-    return { found, added, configured: config.skillSources };
+    return { found: commonSkillRoots(config.codexHome), added: [], configured: config.skillSources };
   }
+  if (!["add", "install", "remove"].includes(action)) throw new CodexSyncError(`Unknown skills action: ${action}`);
+  const requested = options.name ?? rest[0];
+  if (!requested) throw new CodexSyncError(`skills ${action} requires a collection name`);
+  const name = slug(requested);
   if (action === "add" || action === "install") {
     const sourcePath = expandPath(options.path ?? options.to);
-    const name = slug(options.name ?? rest[0]);
     if (!sourcePath) throw new CodexSyncError(`skills ${action} requires --path/--to <directory>`);
     const existing = config.skillSources.find((source) => source.name === name);
-    const item = { name, path: sourcePath, excludes: options.exclude ?? [] };
+    const item = { name, path: sourcePath, excludes: options.exclude ?? existing?.excludes ?? [] };
     if (existing) Object.assign(existing, item);
     else config.skillSources.push(item);
     saveConfig(file, config);
     if (action === "install" && !options["no-sync"]) return { configured: item, sync: syncCommand(options, "pull") };
     return { action: existing ? "updated" : "added", source: item };
   }
-  if (action === "remove") {
-    const name = slug(options.name ?? rest[0]);
-    const before = config.skillSources.length;
-    config.skillSources = config.skillSources.filter((source) => source.name !== name);
-    if (config.skillSources.length === before) throw new CodexSyncError(`Skill collection not configured: ${name}`);
-    saveConfig(file, config);
-    return { action: "removed", name };
-  }
-  throw new CodexSyncError(`Unknown skills action: ${action}`);
+  const before = config.skillSources.length;
+  config.skillSources = config.skillSources.filter((source) => source.name !== name);
+  if (config.skillSources.length === before) throw new CodexSyncError(`Skill collection not configured: ${name}`);
+  saveConfig(file, config);
+  return { action: "removed", name };
 }
 
 function vaultCommand(options, action) {
@@ -1807,7 +2364,11 @@ function doctorCommand(options) {
   if (config) {
     checks.vault = { ok: fs.existsSync(config.vault), path: config.vault, transport: config.transport };
     checks.forbiddenVaultFiles = forbiddenVaultFiles(config.vault);
-    checks.selectedConversations = Object.entries(config.conversations ?? {}).filter(([, event]) => event.selected).map(([id, event]) => {
+    checks.conversationMode = config.conversationMode;
+    checks.pendingProjects = config.pendingProjects ?? [];
+    const waiting = new Map(checks.pendingProjects.flatMap(project => project.chats.map(id => [id, project.key])));
+    const { conversations, sharedIds } = inspectConversationScope(config);
+    checks.selectedConversations = Object.entries(conversations).filter(([, event]) => event.selected).map(([id, event]) => {
       const rollout = findRollout(codexHome, id);
       const indexed = Boolean(threadRow(codexHome, id));
       let audit = null;
@@ -1822,6 +2383,8 @@ function doctorCommand(options) {
       return {
         id,
         title: event.title,
+        waitingForProject: waiting.get(id),
+        waitingForFirstTurn: Boolean(!sharedIds.has(id) && audit?.semanticOk && !audit.completedBytes && audit.openTurns.length === 1),
         rolloutExists: Boolean(rollout),
         rolloutPath: rollout,
         indexedInStateDb: indexed,
@@ -1853,11 +2416,11 @@ function doctorCommand(options) {
       checks.syncthing = { ok: false, error: error.message };
     }
   }
-  const conversationsOk = !config || checks.selectedConversations.every((item) => item.rolloutExists
+  const conversationsOk = !config || checks.selectedConversations.every((item) => item.waitingForFirstTurn || (item.rolloutExists
     && (!checks.sqlite.stateDbExists || item.indexedInStateDb)
     && item.semanticOk
-    && item.indexesConsistent);
-  const vaultConversationsOk = !config || fs.existsSync(maintenanceFile(config)) || checks.selectedConversations.every((item) => item.vaultHealth?.ok);
+    && item.indexesConsistent));
+  const vaultConversationsOk = !config || fs.existsSync(maintenanceFile(config)) || checks.selectedConversations.every((item) => item.waitingForFirstTurn || item.vaultHealth?.ok);
   const transportReady = !config || fs.existsSync(maintenanceFile(config)) || !checks.syncthing?.vaultFolder?.paused;
   checks.ok = checks.node.ok && checks.codexHome.ok && (!config || checks.vault.ok) && (checks.forbiddenVaultFiles?.length ?? 0) === 0 && (!config?.syncthing || checks.syncthing.ok) && conversationsOk && vaultConversationsOk && transportReady;
   return checks;
@@ -1865,7 +2428,8 @@ function doctorCommand(options) {
 
 function statusCommand(options) {
   const { config, file } = loadConfig(options);
-  const selected = Object.entries(config.conversations).filter(([, event]) => event.selected).map(([id, event]) => ({ id, title: event.title }));
+  const { conversations } = inspectConversationScope(config);
+  const selected = Object.entries(conversations).filter(([, event]) => event.selected).map(([id, event]) => ({ id, title: event.title }));
   const conversationConflicts = fs.existsSync(path.join(config.vault, "conversations"))
     ? fs.readdirSync(path.join(config.vault, "conversations"), { withFileTypes: true }).filter((entry) => entry.isDirectory() && fs.existsSync(path.join(config.vault, "conversations", entry.name, "conflict.json"))).map((entry) => entry.name)
     : [];
@@ -1877,9 +2441,12 @@ function statusCommand(options) {
     deviceId: config.deviceId,
     transport: config.transport,
     vault: config.vault,
+    conversationMode: config.conversationMode,
     selectedConversations: selected,
     skillSources: config.skillSources,
     projects: Object.values(config.projects ?? {}),
+    pendingProjects: config.pendingProjects ?? [],
+    projectBindings: config.projectBindings ?? {},
     projectCatalogs: listProjectCatalogs(config).map((catalog) => ({ deviceId: catalog.deviceId, syncthingDeviceId: catalog.syncthingDeviceId ?? null, updatedAt: catalog.updatedAt, projects: (catalog.projects ?? []).map((project) => ({ id: project.id ?? null, label: project.label, path: project.path, tasks: project.tasks?.length ?? 0, configured: project.configured !== false })) })),
     syncthing: config.syncthing,
     deviceReports: listDeviceReports(config).map((report) => ({ deviceId: report.deviceId, platform: report.platform, protocolRevision: report.protocolRevision ?? 1, scriptSha256: report.scriptSha256 ?? null, selectedConversations: report.selectedConversations.length, skillSources: report.skillSources.map((source) => ({ name: source.name, skillDirectories: source.skillDirectories, files: source.files })), daemonInstalled: report.daemon?.installed, lastRunOk: report.lastRun?.ok ?? null })),
@@ -1940,7 +2507,7 @@ function daemonCommand(options, action) {
   const dryRun = Boolean(options["dry-run"]);
   if (process.platform === "win32") {
     const start = new Date(Date.now() + 60_000).toTimeString().slice(0, 5);
-    const xml = `<?xml version="1.0" encoding="UTF-16"?>\n<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>Sync selected Codex conversations and personal skills.</Description></RegistrationInfo><Triggers><CalendarTrigger><StartBoundary>${new Date().toISOString().slice(0, 10)}T${start}:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay><Repetition><Interval>PT${minutes}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></CalendarTrigger></Triggers><Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings><Actions Context="Author"><Exec><Command>${xmlEscape(process.execPath)}</Command><Arguments>${xmlEscape(`--no-warnings "${SCRIPT_PATH}" sync --config "${file}" --quiet`)}</Arguments></Exec></Actions></Task>`;
+    const xml = `<?xml version="1.0" encoding="UTF-16"?>\n<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>Sync Codex conversations in scope and enabled personal skills.</Description></RegistrationInfo><Triggers><CalendarTrigger><StartBoundary>${new Date().toISOString().slice(0, 10)}T${start}:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay><Repetition><Interval>PT${minutes}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></CalendarTrigger></Triggers><Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings><Actions Context="Author"><Exec><Command>${xmlEscape(process.execPath)}</Command><Arguments>${xmlEscape(`--no-warnings "${SCRIPT_PATH}" sync --config "${file}" --quiet`)}</Arguments></Exec></Actions></Task>`;
     atomicWrite(target.spec, Buffer.from(`\ufeff${xml}`, "utf16le"), dryRun);
     if (!dryRun) run("schtasks.exe", ["/Create", "/F", "/TN", target.task, "/XML", target.spec]);
   } else if (process.platform === "darwin") {
@@ -1952,7 +2519,7 @@ function daemonCommand(options, action) {
 }
 
 function helpText() {
-  return `Codex Sync v${PACKAGE_VERSION}\n\nCLI command: codexsync\n\nCommands:\n  init --vault PATH [--transport folder|git] [--repo URL]\n  vault use --vault PATH [--transport folder|git] [--repo URL]\n  sync|push|pull [--dry-run]\n  status | doctor\n  maintenance on|off|status [--reason TEXT]\n  conversation select <current|id|title>\n  conversation unselect <id|title>\n  conversation list\n  conversation audit <current|id|title>\n  conversation repair <current|id|title> [--title TITLE]\n  conversation resolve <id> --from-device DEVICE\n  skills list|discover\n  skills add --name NAME --path PATH [--exclude NAME]\n  skills remove NAME\n  skills install NAME --to PATH\n  project discover | project catalogs\n  project add|select <current|PATH> [--id ID] [--label LABEL] [--share-with all|DEVICE] [--ignore PATTERN] [--no-tasks]\n  project tasks <current|PATH>\n  project accept <ID> --path PATH [--no-register]\n  project map --from SOURCE_PATH --to LOCAL_PATH | project register <current|PATH>\n  project list | project status <ID|PATH> | project rescan <ID|PATH>\n  project remove <ID|PATH>  (registration only; keeps local files)\n  syncthing configure --syncthing-exe PATH | syncthing status\n  syncthing add-device --device-id ID [--name NAME]\n  device report | device list\n  daemon install|uninstall|status [--minutes 5] [--dry-run]\n\nGlobal options: --config PATH --json --quiet`;
+  return `Codex Sync v${PACKAGE_VERSION}\n\nCLI command: codexsync\n\nCommands:\n  init --vault PATH [--transport folder|git] [--repo URL] [--conversation-mode all|selected]\n  vault use --vault PATH [--transport folder|git] [--repo URL]\n  sync|push|pull [--dry-run] [--no-agent]\n  status | doctor\n  maintenance on|off|status [--reason TEXT]\n  conversation mode [all|selected] [--dry-run]  (new profiles default to all)\n  conversation select <current|id|title>\n  conversation unselect <current|id|title>  (exclude from future syncs)\n  conversation list\n  conversation audit <current|id|title>\n  conversation repair <current|id|title> [--title TITLE]\n  conversation resolve <id> --from-device DEVICE\n  skills list|discover  (read-only, new profiles sync personal skills by default)\n  skills add --name NAME --path PATH [--exclude NAME]\n  skills remove NAME  (keep local and vault files)\n  skills install NAME --to PATH [--exclude NAME] [--no-sync]\n  project discover | project catalogs | project pending\n  project bind KEY --to PATH | project defer KEY\n  project add|select <current|PATH> [--id ID] [--label LABEL] [--share-with all|DEVICE] [--ignore PATTERN] [--no-tasks]\n  project tasks <current|PATH>\n  project accept <ID> --path PATH [--no-register]\n  project map --from SOURCE_PATH --to LOCAL_PATH | project register <current|PATH>\n  project list | project status <ID|PATH> | project rescan <ID|PATH>\n  project remove <ID|PATH>  (registration only; keeps local files)\n  syncthing configure --syncthing-exe PATH | syncthing status\n  syncthing add-device --device-id ID [--name NAME]\n  device report | device list\n  daemon install|uninstall|status [--minutes 5] [--dry-run]\n\nGlobal options: --config PATH --json --quiet`;
 }
 
 function printResult(result, options) {
@@ -1960,6 +2527,50 @@ function printResult(result, options) {
   if (options.json) console.log(JSON.stringify(result, null, 2));
   else if (typeof result === "string") console.log(result);
   else console.log(JSON.stringify(result, null, 2));
+}
+
+// Ask after the vault lock has been released. Scheduled or piped commands
+// expose the same choices through project pending and never consume stdin.
+async function askAboutProjects(options, result) {
+  if (!result.pendingProjects?.length || options.quiet || options.json || options["dry-run"]
+    || !process.stdin.isTTY || !process.stdout.isTTY) return result;
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  let boundChats = 0;
+  try {
+    for (const item of result.pendingProjects) {
+      console.log(`\nProject ${JSON.stringify(item.source.root)} · ${item.chats.length} chat(s) · ${item.reason}`);
+      const choices = item.candidates.filter(directory);
+      choices.forEach((dir, index) => console.log(`  ${index + 1}. ${JSON.stringify(dir)}`));
+      for (;;) {
+        const answer = (await terminal.question("Choose a number or enter the local project path (Enter to defer) > ")).trim();
+        if (!answer) {
+          await projectCommand(options, "defer", [item.key]);
+          break;
+        }
+        const to = /^\d+$/.test(answer) ? choices[Number(answer) - 1] : answer;
+        try {
+          await projectCommand({ ...options, to }, "bind", [item.key]);
+          boundChats += item.chats.length;
+          break;
+        } catch (error) { console.error(error.message); }
+      }
+    }
+  } finally { terminal.close(); }
+  result.pendingProjects = [];
+  result.warnings = result.warnings.filter(warning => warning !== pendingWarning);
+  if (boundChats) {
+    const retry = syncCommand({ ...options, "no-agent": true }, "pull");
+    result.projectsPending = retry.projectsPending;
+    result.pendingProjects = retry.pendingProjects;
+    result.conversationsPulled += retry.conversationsPulled;
+    result.skillFilesPulled += retry.skillFilesPulled;
+    result.conversationsSkipped = Math.max(result.conversationsSkipped - boundChats, retry.conversationsSkipped);
+    for (const key of ["conversationConflicts", "conversationErrors", "skillConflicts"]) {
+      result[key] = Math.max(result[key], retry[key]);
+    }
+    result.warnings = [...new Set([...result.warnings, ...retry.warnings])];
+  }
+  return result;
 }
 
 async function main() {
@@ -1973,12 +2584,13 @@ async function main() {
   else if (command === "project") result = await projectCommand(options, subcommand ?? "list", rest);
   else if (command === "syncthing") result = syncthingCommand(options, subcommand ?? "status");
   else if (command === "device") result = deviceCommand(options, subcommand ?? "list");
-  else if (["sync", "push", "pull"].includes(command)) result = syncCommand(options, command);
+  else if (["sync", "push", "pull"].includes(command)) result = await askAboutProjects(options, syncCommand(options, command));
   else if (command === "status") result = statusCommand(options);
   else if (command === "doctor") result = doctorCommand(options);
   else if (command === "conversation") {
     if (subcommand === "select") result = selectConversation(options, rest.join(" "), true);
     else if (subcommand === "unselect") result = selectConversation(options, rest.join(" "), false);
+    else if (subcommand === "mode") result = conversationModeCommand(options, rest[0]);
     else if (subcommand === "list") result = listConversationSelections(options);
     else if (subcommand === "audit") result = auditConversationCommand(options, rest.join(" ") || "current");
     else if (subcommand === "repair") result = repairConversationCommand(options, rest.join(" ") || "current");

@@ -17,10 +17,12 @@ Use `$codex-sync` for native Codex skill invocation. `/codex-sync` is a conversa
 | Request | Result |
 | --- | --- |
 | `$codex-sync current` | Select the current Codex task, then synchronize it. |
-| `$codex-sync` | Synchronize all selected tasks and configured skill roots now. |
+| `$codex-sync` | Sync chats and personal skills now. New profiles include ordinary non-archived chats and standard personal skill paths. |
+| `$codex-sync mode all` | Automatically include existing and future chats on this device. |
+| `$codex-sync exclude current` | Stop sharing this chat on future runs. |
 | `$codex-sync status` | Show local configuration, selected tasks, sources, conflicts, and scheduler state. |
 | `$codex-sync devices` | Show reports received from every bootstrapped device. |
-| `$codex-sync skills` | Discover common personal skill roots and synchronize them. |
+| `$codex-sync skills` | Inspect available local roots and enabled collections without changing them. |
 | `$codex-sync doctor` | Check Node, Codex storage, vault, SQLite index, Syncthing access, and forbidden files. |
 | `$codex-sync audit <task>` | Check JSONL syntax, tool-call/output pairs, turn closure, and local index agreement. |
 | `$codex-sync repair <task>` | Back up and repair interrupted tool events and stale older turns without inventing output. |
@@ -31,35 +33,81 @@ Use `$codex-sync` for native Codex skill invocation. `/codex-sync` is a conversa
 
 ## Daily workflows
 
-### Select a task once
+### Choose which chats to sync
 
-From the task to preserve, invoke `$codex-sync current`. Selection propagates to the other devices. Only explicitly selected tasks are synchronized.
+New profiles use `all`. Run `codexsync sync` or invoke `$codex-sync` once per handoff, or set up the scheduler. Each run discovers existing and newly created chats across projects. Project file sharing and personal skill collections remain separate. Archived chats and background subagents are outside automatic discovery.
 
-To select by title or ID from another task, run:
+Until the first turn completes, the prompt, title and preview stay local. Later syncs share the last completed history while a new turn or tool result is pending. The same boundary applies to catalogs and standalone device reports. Close the receiving client before importing a chat it has loaded.
 
-```text
-node <skill-dir>/scripts/codexsync.mjs conversation select "<title-or-thread-id>"
-node <skill-dir>/scripts/codexsync.mjs sync
+Use the following commands to inspect the current device and preview a switch. Counts include candidates that are still waiting for a completed turn.
+
+```sh
+codexsync conversation mode
+codexsync conversation list
+codexsync conversation mode all --dry-run
 ```
 
-If a title matches more than one task, use the full thread ID.
+Older configurations without a mode keep the previous `selected` behavior. Switch each device that should participate in automatic handoffs with `codexsync conversation mode all`. This only changes local configuration. The next `sync` or `push` can publish all existing eligible chats, including those from unrelated projects.
+
+To use manual selection, pass `--conversation-mode selected` at initialization or run `codexsync conversation mode selected`. This device then follows only explicit selections, including those received from peers. A chat discovered automatically on another device requires an explicit selection to reach a device in `selected` mode. Use `codexsync conversation select "<title-or-thread-id>"` or invoke `$codex-sync current`. If a title is ambiguous, use the full thread ID.
 
 ### Stop future synchronization
 
-Run `conversation unselect <id-or-title>`, then `sync`. Existing vault data is retained; unselect is not deletion.
+Run `codexsync conversation unselect "<id-or-title>"` before the first sync to keep a chat private. For a previously shared chat, run `sync` to propagate the exclusion. Other devices stop sharing it when they receive the update. Existing local and vault copies remain in place. Use `conversation select` to restore the chat. Changing modes, rescanning and selecting a project preserve individual exclusions.
 
 ### Synchronize personal skills
 
-Configured roots synchronize automatically. Add a nonstandard root once:
+Run `codexsync sync` on each device. New profiles automatically include the following paths. Each name maps a local directory to `<vault>/skills/<name>/`. The local paths can differ across devices.
+
+| Name | Local path | Included at setup |
+| --- | --- | --- |
+| `codex` | `$CODEX_HOME/skills` (normally `~/.codex/skills`) | Even on a fresh device with no skills yet |
+| `agents` | `~/.agents/skills` | If present |
+| `hermes` | `~/.hermes/skills` | If present |
+| `hermes-config` | `~/.config/hermes/skills` | If present |
+| `hermes-macos` | `~/Library/Application Support/Hermes/skills` | If present |
+
+Each sync picks up new files within those directories. Upgrades keep the saved paths and exclusions, including an empty list. Use `skills list` to view configured paths and `skills discover` to inspect available directories. Both commands are read-only.
+
+To stop syncing a directory, run `codexsync skills remove codex` (or substitute the name from `skills list`) on that device. Existing local files, vault files and conflict copies remain in place. Run this before the first sync if the directory should stay private.
+
+Use `skills add` for paths created after setup, custom paths or exclusions. For example, to keep a directory named `private` local, set the exclusion before syncing.
 
 ```text
-node <skill-dir>/scripts/codexsync.mjs skills add --name <collection> --path "<skill-root>" --exclude .system
+node <skill-dir>/scripts/codexsync.mjs skills add --name codex --path "<skill-root>" --exclude private
 node <skill-dir>/scripts/codexsync.mjs sync
 ```
 
-Use stable collection names across devices. Keep incompatible agent ecosystems in separate collections such as `codex` and `hermes`; central storage does not require installing every collection into every agent.
+To use a different receiving directory and pull immediately, run the following command. Use `--no-sync` to postpone the pull. The normal pull also processes chats in scope and other enabled collections.
+
+```text
+node <skill-dir>/scripts/codexsync.mjs skills install codex --to "<local-root>" --exclude private
+```
+
+Each enabled root participates in future syncs in both directions. Exclusions apply to uploads and downloads on that device. The built-in exclusions include `.system`. Simultaneous edits produce conflict copies. A missing file on one side can be restored from the other.
+
+### Find a local project
+
+Quit the receiving Codex client before importing a chat it has open. Run `codexsync pull` or `codexsync sync`. A chat started in `D:\work\api\tests` on A can resume in `/workspace/backend/tests` on B when the checkouts match. You can keep different directory names and branches. Have the files available on B first. Discovery never clones a repository or switches branches.
+
+1. Codex Sync rechecks saved choices and explicit path maps. It can match a shared Syncthing project by folder ID. The vault's own ID is excluded.
+2. It checks known Codex workspaces, common development directories and Git worktrees for a unique checkout with a matching Git remote. SSH and HTTPS forms can identify the same repository. Several clones or worktrees require a choice even if one is on the same commit. Add search locations with `CODEX_SYNC_PROJECT_ROOTS`, using the system's PATH separator.
+3. For unresolved searches, a read-only `codex exec` can suggest directories. The CLI checks the paths again. A similar directory name or the agent's recommendation alone cannot authorize an import. The model provider may receive project names, paths and file excerpts. Use `--no-agent` or set `CODEX_SYNC_NO_AGENT=1` in the process running sync to disable this step. A dry run never calls the agent.
+4. In a terminal, choose a numbered candidate, enter an existing **project root** or press Enter to defer. One choice covers all the project's chats. A successful choice triggers another pull. With `--json`, `--quiet` or no terminal, the command returns without prompting. Inspect unresolved projects and make a choice later with the commands below.
+
+```sh
+codexsync project pending
+codexsync project bind <key> --to "<local-project-root>"
+codexsync pull
+```
+
+Use `codexsync project defer <key>` to silence the same question until evidence changes. Deferred history stays in the vault. Other projects continue syncing. The next pull retries discovery. To explicitly map a source prefix, use `codexsync project map --from "<source-root>" --to "<local-root>"`. Choose an existing directory with the required subdirectories.
+
+If a fork is waiting for its parent's index, resume the parent once in Codex, quit that client and run `pull` again. A missing, excluded or divergent parent or an unverified range keeps the fork pending. See [fork boundaries](protocol.md#2-conversation-reconciliation).
 
 ### Register a project
+
+Use this workflow to sync the project **files** themselves through Syncthing. Automatic chat path discovery works independently.
 
 First inspect the roots and task grouping known to Codex:
 
@@ -73,7 +121,7 @@ Run this once on the originating device from the actual project root:
 $codex-sync project current
 ```
 
-`project add` also selects every non-archived task whose `cwd` belongs to the project root. Run `sync` so the portable project catalog and those stable task histories reach the vault.
+`project add` explicitly selects non-archived tasks under that project except individually excluded chats. Use `--no-tasks` to skip that selection step. The device's chat mode still applies. Run `sync` to publish the portable project catalog and completed histories.
 
 On another device, inspect and accept the advertised folder ID:
 
@@ -107,7 +155,8 @@ For an actively running task, `stable: false` is expected until its final answer
 - `skillConflicts`: files changed differently on both sides; originals remain untouched.
 - `projectSharesAdded`: configured projects newly shared with paired Syncthing devices.
 - `warnings`: actionable conditions; do not ignore them during deployment.
-- `conversationsSkipped`: active or semantically incomplete snapshots/heads that were deliberately quarantined.
+- `projectsPending` counts unresolved workspaces, including deferred choices. `pendingProjects` lists the ones that need attention on this device.
+- `conversationsSkipped` counts incomplete histories and chats waiting on a directory or parent. Check the warnings for details.
 - `conversationErrors`: per-task failures contained without stopping unrelated collections.
 
 A new device commonly reports `conversationsPushed: 0` and `conversationsPulled: 1` on its first sync. That is normal: it had nothing local to publish. Its next manual or scheduled sync publishes its own device head.
